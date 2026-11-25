@@ -2005,14 +2005,15 @@ function renderStockCards(items) {
                         </div>
                     </div>
 
-                    <!-- 3. TODAY ACTION Highlight Badge & FCS 점수 -->
+                    <!-- 3. TODAY ACTION Highlight Badge & FFCS 점수 -->
                     <div class="today-action-hero-bar" style="margin-bottom: 10px;">
                         <div class="hero-action-left">
                             <span class="hero-action-title">⚡ TODAY ACTION</span>
+                            ${formatEngineVersionBadge(item.engine_version)}
                             <span class="action-badge ${actionObj.class}">${actionObj.label}</span>
                         </div>
                         <div class="hero-action-right">
-                            <span class="hero-ffcs-pill">FCS: <strong>${item.ffcs_score != null ? item.ffcs_score : '-'}점</strong></span>
+                            <span class="hero-ffcs-pill">FFCS: <strong>${item.ffcs_score != null ? item.ffcs_score : '-'}점</strong></span>
                         </div>
                     </div>
 
@@ -2643,13 +2644,21 @@ function renderStepAnalysisSummaryHTML(tech, flow) {
             </div>`;
         } else if (rsData.available === true) {
             const rsStateMap = {
-                'STRONG': '매우 강함',
-                'OUTPERFORM': '강함',
-                'NEUTRAL': '중립',
-                'UNDERPERFORM': '약함',
-                'WEAK': '매우 약함'
+                'STRONG': '20일 시장 대비 매우 강한 상대강세',
+                'OUTPERFORM': '20일 시장 대비 상대적 강세',
+                'NEUTRAL': '20일 시장 대비 중립',
+                'UNDERPERFORM': '20일 시장 대비 상대적 약세',
+                'WEAK': '20일 시장 대비 매우 약한 상대약세'
             };
-            const rsStateKo = rsStateMap[rsData.rs_state] || rsData.rs_state || '중립';
+            const rsStateKo = rsStateMap[rsData.rs_state] || rsData.rs_state || '20일 시장 대비 중립';
+            const isRelDefenseInDrop = (
+                (rsData.rs_state === 'STRONG' || rsData.rs_state === 'OUTPERFORM')
+                && rsData.stock_return_20d !== null && rsData.stock_return_20d !== undefined
+                && Number(rsData.stock_return_20d) < 0
+            );
+            const relDropNote = isRelDefenseInDrop
+                ? `<span style="color:#fbbf24; font-size:0.74rem; margin-left:4px;">(하락장 상대 방어 · 절대 상승 아님)</span>`
+                : '';
 
             let stateColor = '#cbd5e1';
             if (rsData.rs_state === 'STRONG' || rsData.rs_state === 'OUTPERFORM') {
@@ -2673,10 +2682,10 @@ function renderStepAnalysisSummaryHTML(tech, flow) {
 
             html += `
             <div class="step-summary-block rs-block" style="margin-top:6px; padding:6px 10px; background:rgba(30,41,59,0.5); border:1px solid rgba(255,255,255,0.06); border-radius:6px; font-size:0.82rem;">
-                <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:2px;">
+                <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:4px; margin-bottom:2px;">
                     <div>
-                        <span style="color:#f59e0b; font-weight:600;">[시장 대비 강도]</span> 
-                        <strong style="color:${stateColor}; margin-left:4px;">${rsStateKo}</strong>
+                        <span style="color:#f59e0b; font-weight:600;">[시장 대비 상대강도]</span> 
+                        <strong style="color:${stateColor}; margin-left:4px;">${rsStateKo}</strong>${relDropNote}
                         <span style="color:#e2e8f0; font-weight:600; margin-left:6px;">20일 ${rs20Str}%p</span> 
                         <span style="color:#94a3b8; font-size:0.78rem;">/ ${bmName}</span>
                     </div>
@@ -2836,13 +2845,20 @@ function renderCompactMetricsHTML(tech, flow) {
                 rsColor = '#94a3b8';
             } else if (rsData.available === true) {
                 const rsStateMap = {
-                    'STRONG': '매우 강함',
-                    'OUTPERFORM': '강함',
-                    'NEUTRAL': '중립',
-                    'UNDERPERFORM': '약함',
-                    'WEAK': '매우 약함'
+                    'STRONG': '20일 상대적 매우 강세',
+                    'OUTPERFORM': '20일 상대적 강세',
+                    'NEUTRAL': '20일 시장 중립',
+                    'UNDERPERFORM': '20일 상대적 약세',
+                    'WEAK': '20일 상대적 매우 약세'
                 };
-                rsKo = rsStateMap[rsData.rs_state] || rsData.rs_state || '중립';
+                rsKo = rsStateMap[rsData.rs_state] || rsData.rs_state || '20일 시장 중립';
+                if (
+                    (rsData.rs_state === 'STRONG' || rsData.rs_state === 'OUTPERFORM')
+                    && rsData.stock_return_20d !== null && rsData.stock_return_20d !== undefined
+                    && Number(rsData.stock_return_20d) < 0
+                ) {
+                    rsKo += '(하락장 방어)';
+                }
                 if (rsData.rs_state === 'STRONG' || rsData.rs_state === 'OUTPERFORM') rsColor = '#f87171';
                 else if (rsData.rs_state === 'WEAK' || rsData.rs_state === 'UNDERPERFORM') rsColor = '#60a5fa';
             }
@@ -4683,6 +4699,22 @@ function closeIndicatorHelpModal() {
     if (modal) modal.style.display = 'none';
 }
 
+// 실제 적용된 매매판단 엔진 버전 뱃지 (API engine_version 동적 표시, 하드코딩 금지)
+function formatEngineVersionBadge(engineVersion) {
+    if (!engineVersion) return '';
+    const v = String(engineVersion).trim().toUpperCase();
+    if (v === 'V2') {
+        return `<span title="V2 매매판단 엔진 적용" style="font-size: 11px; font-weight: 800; padding: 2px 7px; border-radius: 10px; background: rgba(16, 185, 129, 0.16); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.4); letter-spacing: 0.3px;">V2</span>`;
+    }
+    if (v === 'V1_FALLBACK') {
+        return `<span title="V2 오류로 V1 엔진 자동 복귀" style="font-size: 11px; font-weight: 800; padding: 2px 7px; border-radius: 10px; background: rgba(245, 158, 11, 0.18); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.45); letter-spacing: 0.3px;">V1(자동복귀)</span>`;
+    }
+    if (v === 'V1') {
+        return `<span title="V1 매매판단 엔진 적용" style="font-size: 11px; font-weight: 800; padding: 2px 7px; border-radius: 10px; background: rgba(148, 163, 184, 0.18); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.4); letter-spacing: 0.3px;">V1</span>`;
+    }
+    return `<span style="font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 10px; background: rgba(148, 163, 184, 0.15); color: #cbd5e1;">${escapeHtml(v)}</span>`;
+}
+
 // 🎯 5가지 액션 뱃지 세트 (해당되는 1건은 진하고 크게, 나머지 4건은 연하고 작게)
 function render5ActionStepBar(currentDecisionKey) {
     const steps = [
@@ -4743,7 +4775,7 @@ function renderSingleQuoteCard(data, ticker, name, fundamentalState) {
     const timingReasons = timing.reasons || ["보조지표 관망 영역 유지"];
     const timingReasonText = timingReasons.join(' / ');
 
-    const marketVal = tech.market || 'KOSPI';
+    const marketVal = tech.market || data.market || (tech.relative_strength_analysis && tech.relative_strength_analysis.benchmark) || 'KOSPI';
     const marketClass = marketVal.toLowerCase();
 
     // 기관 동조화 텍스트 안전 추출 ([object Object] 버그 방지)
@@ -4806,10 +4838,10 @@ function renderSingleQuoteCard(data, ticker, name, fundamentalState) {
                     <span style="font-size: 19px; font-weight: 800; color: #38bdf8; margin-left: 6px;">${curPrice.toLocaleString()}원</span>
                 </div>
 
-                <!-- 우측: TODAY ACTION & FCS, 5가지 액션 뱃지 바 -->
+                <!-- 우측: TODAY ACTION & FFCS, 실제 적용 엔진 버전, 5가지 액션 뱃지 바 -->
                 <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-                    <div style="font-size: 15px; color: #f97316; font-weight: 800; letter-spacing: 0.3px; text-shadow: 0 0 10px rgba(249, 115, 22, 0.35);">
-                        ⚡ TODAY ACTION <span style="margin-left: 4px; color: #38bdf8; font-size: 15px; font-weight: 800;">FCS: ${flow.ffcs_score != null ? flow.ffcs_score : '-'}점</span>
+                    <div style="font-size: 15px; color: #f97316; font-weight: 800; letter-spacing: 0.3px; text-shadow: 0 0 10px rgba(249, 115, 22, 0.35); display: inline-flex; align-items: center; gap: 6px;">
+                        ⚡ TODAY ACTION ${formatEngineVersionBadge(dec.engine_version)} <span style="color: #38bdf8; font-size: 15px; font-weight: 800;">FFCS: ${flow.ffcs_score != null ? flow.ffcs_score : '-'}점</span>
                     </div>
 
                     <!-- 5가지 액션 차등 하이라이트 바 (해당 1건 크게/진하게, 나머지 연하게) -->

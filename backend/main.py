@@ -207,6 +207,8 @@ def test_market_pipeline(ticker: str = Query("005930", description="종목코드
         "status": "success",
         "ticker": ticker_code,
         "name": name,
+        "market": "ETF" if p_asset == "ETF" else p_market,
+        "asset_type": p_asset,
         "metadata": {
             "updated_at": flow_data["updated_at"],
             "source": flow_data["source"],
@@ -350,6 +352,8 @@ def analyze_decision(
         "status": "success",
         "ticker": ticker_code,
         "name": name,
+        "market": "ETF" if asset_type == "ETF" else market,
+        "asset_type": asset_type,
         "metadata": {
             "updated_at": flow_data["updated_at"],
             "source": flow_data["source"],

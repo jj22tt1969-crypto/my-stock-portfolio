@@ -502,6 +502,8 @@ def calculate_technical_indicators(
 
     return {
         "data_available": True,
+        "market": "ETF" if str(asset_type or "").upper() == "ETF" else str(market or "KOSPI").upper(),
+        "asset_type": str(asset_type or "STOCK").upper(),
         "latest_close": int(latest_close),
         "ma5": round(ma5_val, 1),
         "ma20": round(ma20_val, 1),
