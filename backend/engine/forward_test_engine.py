@@ -340,6 +340,26 @@ def record_signal_snapshot(
         ))
         conn.commit()
         conn.close()
+
+        # STEP 4B-3B-2A: 장애 분리 D0 Shadow 메타데이터 후행 기록 (기본 Flag OFF, 실패 시 Legacy 무영향)
+        try:
+            from backend.engine.forward_test_shadow_metadata_engine import (
+                is_shadow_metadata_capture_enabled,
+                capture_d0_shadow_metadata_after_legacy_commit,
+            )
+            if is_shadow_metadata_capture_enabled():
+                capture_d0_shadow_metadata_after_legacy_commit(
+                    ticker=ticker,
+                    name=name,
+                    asset_type=asset_type or 'STOCK',
+                    signal_date=today_str,
+                    price=float(price),
+                    analysis_data=analysis_data,
+                    legacy_save_ok=True,
+                )
+        except Exception:
+            pass
+
         return True
     except Exception as e:
         conn.close()
@@ -349,6 +369,11 @@ def delete_signal_snapshot(signal_id: int) -> bool:
     """Forward Test 신호 스냅샷 삭제 (ID 기반)"""
     init_forward_test_db()
     conn, db_type = get_connection()
+    if db_type == "SQLITE":
+        try:
+            conn.execute("PRAGMA foreign_keys = ON")
+        except Exception:
+            pass
     cursor = get_cursor(conn, db_type)
     ph = "%s" if db_type == "POSTGRESQL" else "?"
     try:

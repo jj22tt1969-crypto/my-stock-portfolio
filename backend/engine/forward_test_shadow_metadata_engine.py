@@ -18,20 +18,35 @@ STEP 4B-3A — Forward Test D0 Shadow 메타데이터 독립 저장 모듈
 
 import json
 import logging
+import os
 import re
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import pandas as pd
 
 logger = logging.getLogger(__name__)
 
-# 기본 OFF Feature Flag — 사용자 승인 전 실사용 저장 경로 연결·활성화 금지
+# 기본 OFF Feature Flag — 사용자 승인 전 실사용 저장 경로 활성화 금지
 ENABLE_FORWARD_TEST_SHADOW_METADATA: bool = False
 
 # 스키마 및 정책 상수
 SHADOW_METADATA_TABLE_NAME: str = "forward_test_shadow_metadata"
 SHADOW_METADATA_SCHEMA_VERSION: str = "d0_shadow_meta_v2"
+DEFAULT_SHADOW_ENGINE_VERSION: str = "shadow_v2_a73da36"
+DEFAULT_SHADOW_GIT_SHA: str = "a73da36"
 OHLC_COLLECTION_POLICY: str = "OPTION_A_REUSE_IN_MEMORY_ONLY"
+
+
+def is_shadow_metadata_capture_enabled() -> bool:
+    """
+    D0 Shadow 메타데이터 자동 후행 기록 활성화 여부 (기본 False).
+    코드 상수(ENABLE_FORWARD_TEST_SHADOW_METADATA)가 True이거나,
+    환경변수 ENABLE_FORWARD_TEST_SHADOW_METADATA가 1/true/yes/on인 경우에만 True.
+    """
+    if ENABLE_FORWARD_TEST_SHADOW_METADATA:
+        return True
+    env_val = (os.getenv("ENABLE_FORWARD_TEST_SHADOW_METADATA") or "").strip().lower()
+    return env_val in ("1", "true", "yes", "on")
 
 # D0 시점 무결성 구분 (Section 5)
 PROVENANCE_CONTEMPORANEOUS: str = "CONTEMPORANEOUS"      # D0 당시 실시간 생성 판단
@@ -925,3 +940,205 @@ def validate_migration_sql_static() -> Dict[str, Any]:
         "postgresql_index_count": len(POSTGRESQL_CREATE_INDEXES_DDL),
         "issues": issues,
     }
+
+
+def capture_d0_shadow_metadata_after_legacy_commit(
+    *,
+    ticker: str,
+    name: str,
+    asset_type: str,
+    signal_date: str,
+    price: float,
+    analysis_data: Dict[str, Any],
+    legacy_save_ok: bool,
+    df: Optional[pd.DataFrame] = None,
+    return_rate: Optional[float] = None,
+    has_position: Optional[bool] = None,
+    engine_version: str = DEFAULT_SHADOW_ENGINE_VERSION,
+    git_sha: str = DEFAULT_SHADOW_GIT_SHA,
+    allow_live_tradability_fetch: bool = False,
+    conn_factory: Optional[Callable[[], Tuple[Any, str]]] = None,
+    enabled_override: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """
+    Legacy record_signal_snapshot() 커밋 완료 직후 별도 트랜잭션/커넥션에서 실행되는
+    장애 분리 D0 Shadow 메타데이터 후행 기록 오케스트레이터 (Fail-safe, 예외 미전파).
+
+    원칙:
+    - Feature Flag OFF 시 DB 연결·Shadow 연산 없이 즉시 DISABLED_FLAG_OFF 반환.
+    - 신규 테이블이 없는 환경(예: 미마이그레이션 Supabase)에서도 TABLE_NOT_FOUND로 무해 스킵.
+    - 옵션 A OHLC 정책: 별도 외부 시세 재조회 금지, 호출부에서 전달된 메모리 df만 읽기 전용 사용.
+    - 입력 객체(analysis_data, df)를 절대 변형하지 않음.
+    - 어떤 예외가 발생해도 호출부(record_signal_snapshot)로 예외를 전파하지 않음.
+    """
+    is_enabled = is_shadow_metadata_capture_enabled() if enabled_override is None else bool(enabled_override)
+    if not is_enabled:
+        return {"saved": False, "status": "DISABLED_FLAG_OFF", "signal_id": None, "errors": []}
+
+    if not legacy_save_ok:
+        return {"saved": False, "status": "SKIPPED_LEGACY_SAVE_FAILED", "signal_id": None, "errors": []}
+
+    conn = None
+    try:
+        # 1. 독립 DB 커넥션/트랜잭션 확보 (Legacy 커넥션과 완전 분리)
+        if conn_factory is not None:
+            conn, db_type = conn_factory()
+        else:
+            from backend.engine.forward_test_engine import get_connection
+            conn, db_type = get_connection()
+
+        if str(db_type).upper() == "SQLITE":
+            try:
+                conn.execute("PRAGMA foreign_keys = ON")
+            except Exception:
+                pass
+
+        # 2. 테이블 존재 여부 선확인 (운영 Supabase 등 미생성 환경 보호)
+        if not check_shadow_table_exists(conn, db_type):
+            return {
+                "saved": False,
+                "status": "TABLE_NOT_FOUND",
+                "signal_id": None,
+                "errors": [f"{SHADOW_METADATA_TABLE_NAME} table does not exist"],
+            }
+
+        # 3. 입력 읽기 전용 추출 (변형 금지)
+        a_data = analysis_data if isinstance(analysis_data, dict) else {}
+        dec = a_data.get("decision") if isinstance(a_data.get("decision"), dict) else {}
+        flow = a_data.get("flow_analysis") if isinstance(a_data.get("flow_analysis"), dict) else {}
+        tech = a_data.get("technical_analysis") if isinstance(a_data.get("technical_analysis"), dict) else {}
+        timing = a_data.get("timing_analysis") if isinstance(a_data.get("timing_analysis"), dict) else None
+        meta = a_data.get("metadata") if isinstance(a_data.get("metadata"), dict) else {}
+
+        final_dec = str(dec.get("decision") or "HOLD")
+        eff_df = df if df is not None else (a_data.get("_df") if isinstance(a_data.get("_df"), pd.DataFrame) else None)
+        eff_ret = return_rate if return_rate is not None else _safe_float(a_data.get("return_rate"))
+        eff_pos = has_position if has_position is not None else a_data.get("has_position")
+        if eff_pos is not None:
+            eff_pos = bool(eff_pos)
+
+        # 4. 부모 signal_id 안전 검증 (기존 당일 신호와 가격/판단 불일치 시 오염 차단)
+        res_id = resolve_signal_id_for_d0(
+            conn=conn,
+            db_type=db_type,
+            ticker=ticker,
+            signal_date=signal_date,
+            legacy_save_ok=True,
+            expected_price=float(price),
+            expected_decision=final_dec,
+        )
+        if res_id["status"] != "RESOLVED" or not res_id.get("signal_id"):
+            return {
+                "saved": False,
+                "status": res_id["status"],
+                "signal_id": res_id.get("signal_id"),
+                "errors": [res_id.get("reason", "signal_id unresolved")],
+            }
+        signal_id = int(res_id["signal_id"])
+
+        # 5. P1 / P2 / V2 Shadow 독립 평가 (읽기 전용, 실사용 Action 무변경)
+        from backend.engine.decision_shadow_p1_engine import evaluate_p1_shadow_decision
+        from backend.engine.decision_shadow_p2_engine import evaluate_p2_shadow_decision
+        from backend.engine.decision_shadow_p2_policy_v2 import (
+            PURPOSE_UNKNOWN,
+            evaluate_p2_shadow_policy_v2,
+        )
+
+        # latest_close 보강 복사본 (원본 tech 무수정)
+        tech_eval = dict(tech)
+        if tech_eval.get("latest_close") is None and price and float(price) > 0:
+            tech_eval["latest_close"] = float(price)
+
+        now_dt = datetime.now()
+        now_iso = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+        # 평가 시각은 D0 기준일 기준(당일 기록 시 today==signal_date)
+        eval_ts = now_iso if _extract_iso_date_str(now_iso) == _extract_iso_date_str(signal_date) else f"{signal_date} 15:30:00"
+        data_as_of = a_data.get("data_as_of") or meta.get("updated_at") or flow.get("last_updated")
+        price_as_of = _extract_iso_date_str(str(data_as_of)) if data_as_of else signal_date
+        flow_as_of = price_as_of
+
+        t_info = a_data.get("tradability_info") if isinstance(a_data.get("tradability_info"), dict) else None
+        p1_res = evaluate_p1_shadow_decision(
+            df=eff_df,
+            flow_res=flow,
+            tech_res=tech_eval,
+            timing_res=timing,
+            legacy_decision_res=dec,
+            return_rate=eff_ret,
+            has_position=bool(eff_pos) if eff_pos is not None else False,
+        )
+        p2_res = evaluate_p2_shadow_decision(
+            ticker=ticker,
+            name=name,
+            df=eff_df,
+            flow_res=flow,
+            tech_res=tech_eval,
+            timing_res=timing,
+            legacy_decision_res=dec,
+            asset_type=asset_type or "STOCK",
+            return_rate=eff_ret,
+            has_position=bool(eff_pos) if eff_pos is not None else False,
+            p1_shadow_res=p1_res,
+            tradability_info=t_info,
+            allow_live_tradability_fetch=allow_live_tradability_fetch,
+        )
+        v2_res = evaluate_p2_shadow_policy_v2(
+            ticker=ticker,
+            name=name,
+            df=eff_df,
+            flow_res=flow,
+            tech_res=tech_eval,
+            timing_res=timing,
+            legacy_decision_res=dec,
+            asset_type=asset_type or "STOCK",
+            return_rate=eff_ret,
+            has_position=bool(eff_pos) if eff_pos is not None else False,
+            p1_shadow_res=p1_res,
+            p2_shadow_res=p2_res,
+            tradability_info=t_info,
+            investment_purpose=PURPOSE_UNKNOWN,
+            reference_time=now_dt,
+            allow_live_tradability_fetch=False,
+        )
+
+        # 6. D0 레코드 조립 및 독립 트랜잭션 저장
+        record = build_d0_shadow_metadata_record(
+            signal_id=signal_id,
+            ticker=ticker,
+            name=name,
+            asset_type=asset_type or "STOCK",
+            signal_date=signal_date,
+            engine_version=engine_version,
+            git_sha=git_sha,
+            d0_evaluated_at=eval_ts,
+            data_collected_at=str(data_as_of) if data_as_of else now_iso,
+            price_data_as_of=price_as_of,
+            flow_data_as_of=flow_as_of,
+            tradability_fetched_at=now_iso if (t_info is not None or allow_live_tradability_fetch) else None,
+            df=eff_df,
+            flow_res=flow,
+            tech_res=tech_eval,
+            legacy_decision_res=dec,
+            p1_res=p1_res,
+            p2_res=p2_res,
+            v2_res=v2_res,
+            return_rate=eff_ret,
+            has_position=eff_pos,
+            provenance_type=PROVENANCE_CONTEMPORANEOUS,
+        )
+        return save_d0_shadow_metadata(conn, db_type, record, enabled_override=True)
+    except Exception as e:
+        logger.warning(f"[ForwardTestShadowMeta] post-commit capture failed safely for {ticker}: {type(e).__name__}: {e}")
+        return {
+            "saved": False,
+            "status": "CAPTURE_EXCEPTION_ISOLATED",
+            "signal_id": None,
+            "errors": [f"{type(e).__name__}: {e}"],
+        }
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
