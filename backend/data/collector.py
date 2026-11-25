@@ -525,11 +525,26 @@ def get_stock_flow_data(ticker_or_name: str, min_days: int = 20) -> dict:
     source_name = "Naver Finance (실시간 융합)"
     fetch_days = max(min_days, 160)
     df = fetch_naver_frgn_data(ticker, pages=2)
+    fchart_mfi_map = {}
 
     if not df.empty and len(df) < fetch_days:
         try:
             df_fchart = fetch_naver_fchart_prices(ticker, count=fetch_days + 40)
             if not df_fchart.empty:
+                # P0-3: 이미 수집된 fchart 실제 OHLC로 MFI(14) 시계열 산출 (기존 high/low 컬럼 무변경)
+                try:
+                    fchart_mfi_series = compute_mfi_series(
+                        df_fchart['high_price'],
+                        df_fchart['low_price'],
+                        df_fchart['close_price'],
+                        df_fchart['volume']
+                    )
+                    for d_val, m_val in zip(df_fchart['date'], fchart_mfi_series):
+                        if not pd.isna(m_val):
+                            fchart_mfi_map[str(d_val)] = round(float(m_val), 2)
+                except Exception:
+                    fchart_mfi_map = {}
+
                 earliest_frgn_date = df['date'].iloc[0]
                 older_prices = df_fchart[df_fchart['date'] < earliest_frgn_date].copy()
                 if not older_prices.empty:
@@ -605,6 +620,10 @@ def get_stock_flow_data(ticker_or_name: str, min_days: int = 20) -> dict:
                 'change_rate': round((realtime_info["diff"] / (realtime_info["current_price"] - realtime_info["diff"]) * 100), 2) if (realtime_info["current_price"] - realtime_info["diff"]) > 0 else 0.0
             }
             df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
+
+    # P0-3: 실시간 당일 행 추가 완료 후 날짜 기준으로 실제 fchart MFI 매핑 (미존재 날짜는 NaN/결측 유지)
+    if fchart_mfi_map and not df.empty:
+        df['mfi_actual'] = df['date'].astype(str).map(fchart_mfi_map)
 
     res = {
         "data_available": True,
@@ -755,6 +774,46 @@ def fetch_investor_breakdown_data(ticker: str, days: int = 20) -> dict:
 
 
 
+def compute_mfi_series(
+    high_price: pd.Series,
+    low_price: pd.Series,
+    close_price: pd.Series,
+    volume: pd.Series,
+    window: int = 14
+) -> pd.Series:
+    """
+    기존 MFI (Money Flow Index 14일) 계산 공식을 보존하는 공용 헬퍼.
+    결측 구간은 임의 기본값(50.0)으로 채우지 않고 NaN으로 유지합니다.
+    """
+    tp = (high_price.astype(float) + low_price.astype(float) + close_price.astype(float)) / 3.0
+    rmf = tp * volume.astype(float)
+    tp_diff = tp.diff()
+
+    pos_flow = pd.Series(np.where(tp_diff > 0, rmf, 0.0), index=tp.index)
+    neg_flow = pd.Series(np.where(tp_diff < 0, rmf, 0.0), index=tp.index)
+
+    pos_mf = pos_flow.rolling(window=window).sum()
+    neg_mf = neg_flow.rolling(window=window).sum()
+
+    mfr = pos_mf / neg_mf.replace(0, np.nan)
+    mfi_series = 100 - (100 / (1 + mfr))
+    return mfi_series
+
+
+def compute_rmi_series(close_price: pd.Series, period: int = 14, momentum: int = 4) -> pd.Series:
+    """
+    기존 RMI (Relative Momentum Index 14일, 4일 간격) 계산 공식을 보존하는 공용 헬퍼.
+    """
+    diff4 = close_price.astype(float).diff(momentum).fillna(0)
+    up4 = np.where(diff4 > 0, diff4, 0.0)
+    down4 = np.where(diff4 < 0, -diff4, 0.0)
+    gain_rmi = pd.Series(up4, index=close_price.index).ewm(com=period - 1, min_periods=1).mean()
+    loss_rmi = pd.Series(down4, index=close_price.index).ewm(com=period - 1, min_periods=1).mean()
+    rs_rmi = np.where(loss_rmi == 0, 99999.0, gain_rmi / np.where(loss_rmi == 0, 1.0, loss_rmi))
+    rmi_series = 100.0 - (100.0 / (1.0 + rs_rmi))
+    return pd.Series(rmi_series, index=close_price.index)
+
+
 def fetch_stock_chart_analysis(ticker_or_name: str, timeframe: str = 'day') -> dict:
     """
     최근 6개월간의 가격 이력, 추세선(5/20/60일 이동평균), 거래량, MFI(자금흐름지수) 분석
@@ -806,30 +865,13 @@ def fetch_stock_chart_analysis(ticker_or_name: str, timeframe: str = 'day') -> d
     df.sort_values(by='date', ascending=True, inplace=True)
     df.reset_index(drop=True, inplace=True)
 
-    # 1. MFI (Money Flow Index 14일) 계산
-    tp = (df['high_price'] + df['low_price'] + df['close_price']) / 3.0
-    rmf = tp * df['volume']
-    tp_diff = tp.diff()
-    
-    pos_flow = pd.Series(np.where(tp_diff > 0, rmf, 0.0))
-    neg_flow = pd.Series(np.where(tp_diff < 0, rmf, 0.0))
-    
-    pos_mf = pos_flow.rolling(window=14).sum()
-    neg_mf = neg_flow.rolling(window=14).sum()
-    
-    mfr = pos_mf / neg_mf.replace(0, np.nan)
-    mfi_series = 100 - (100 / (1 + mfr))
+    # 1. MFI (Money Flow Index 14일) 계산 (기존 공식 100% 보존)
+    mfi_series = compute_mfi_series(df['high_price'], df['low_price'], df['close_price'], df['volume'], window=14)
     df['mfi'] = mfi_series.fillna(50.0).round(2)
 
-    # 2. RMI (Relative Momentum Index 14일, 4일 간격) 계산
-    diff4 = df['close_price'].diff(4).fillna(0)
-    up4 = np.where(diff4 > 0, diff4, 0.0)
-    down4 = np.where(diff4 < 0, -diff4, 0.0)
-    gain_rmi = pd.Series(up4).ewm(com=13, min_periods=1).mean()
-    loss_rmi = pd.Series(down4).ewm(com=13, min_periods=1).mean()
-    rs_rmi = np.where(loss_rmi == 0, 99999.0, gain_rmi / np.where(loss_rmi == 0, 1.0, loss_rmi))
-    rmi_series = 100.0 - (100.0 / (1.0 + rs_rmi))
-    df['rmi'] = pd.Series(rmi_series).fillna(50.0).round(2)
+    # 2. RMI (Relative Momentum Index 14일, 4일 간격) 계산 (기존 공식 100% 보존)
+    rmi_series = compute_rmi_series(df['close_price'], period=14, momentum=4)
+    df['rmi'] = rmi_series.fillna(50.0).round(2)
 
     # 3. 이동평균선 (추세선 MA5, MA20, MA60)
     df['ma5'] = df['close_price'].rolling(window=5).mean().fillna(df['close_price']).round(2)

@@ -290,6 +290,41 @@ def calculate_technical_indicators(
     rsi_series = 100 - (100 / (1 + rs))
     rsi_val = float(rsi_series.fillna(50.0).iloc[-1])
 
+    # 2-1. RMI (14일, 4일 간격) & MFI (14일) — 기존 collector 공식 재사용, 결측 시 None (임의 50.0 금지)
+    rmi_val = None
+    mfi_val = None
+    try:
+        from backend.data.collector import compute_rmi_series, compute_mfi_series
+        if len(close) >= 15:
+            rmi_s = compute_rmi_series(close, period=14, momentum=4)
+            last_rmi = rmi_s.iloc[-1]
+            if not pd.isna(last_rmi):
+                rmi_val = round(float(last_rmi), 2)
+
+        # MFI: (1) collector가 실제 fchart OHLC로 산출한 mfi_actual 최우선 재사용
+        if 'mfi_actual' in df.columns and not pd.isna(df['mfi_actual'].iloc[-1]):
+            mfi_val = round(float(df['mfi_actual'].iloc[-1]), 2)
+        # (2) df 자체의 최근 15행에 유효한 실제 OHLC(high != low 또는 close와 상이)가 있으면 직접 계산
+        elif (
+            len(df) >= 15
+            and 'high_price' in df.columns
+            and 'low_price' in df.columns
+            and df['high_price'].tail(15).notna().all()
+            and df['low_price'].tail(15).notna().all()
+        ):
+            h_tail = df['high_price'].tail(15).astype(float)
+            l_tail = df['low_price'].tail(15).astype(float)
+            c_tail = close.tail(15)
+            is_synthetic_flat_ohlc = bool(((h_tail == c_tail) & (l_tail == c_tail)).all())
+            if not is_synthetic_flat_ohlc:
+                mfi_s = compute_mfi_series(df['high_price'], df['low_price'], close, volume, window=14)
+                last_mfi = mfi_s.iloc[-1]
+                if not pd.isna(last_mfi):
+                    mfi_val = round(float(last_mfi), 2)
+    except Exception:
+        rmi_val = None
+        mfi_val = None
+
     # 3. MACD (12, 26, 9)
     ema12 = close.ewm(span=12, adjust=False).mean()
     ema26 = close.ewm(span=26, adjust=False).mean()
@@ -473,6 +508,8 @@ def calculate_technical_indicators(
         "ma60": round(ma60_val, 1),
         "ma120": round(ma120_val, 1),
         "rsi": round(rsi_val, 1),
+        "rmi": rmi_val,
+        "mfi": mfi_val,
         "macd": {
             "macd": round(macd_val, 1),
             "signal": round(macd_sig_val, 1),

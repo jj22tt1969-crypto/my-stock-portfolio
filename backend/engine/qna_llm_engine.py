@@ -422,28 +422,41 @@ def map_intent_data_sources(
 def determine_action_opinion(intent: Optional[str], decision_data: Dict[str, Any], user_stock: Optional[Dict[str, Any]] = None) -> str:
     """
     기존 투자판단(TODAY ACTION)을 변경하지 않고 근거 중심 '의사결정 보조 의견'을 제시합니다.
+    실제 Decision Engine Action 5종(BUY, HOLD, AVERAGE, TAKE_PROFIT, REDUCE) 및 추세필터 억제 상태와 정합화합니다.
     """
     decision = decision_data.get("decision", "HOLD")
-    buy_score = decision_data.get("buy_score", 0)
     sell_score = decision_data.get("sell_score", 0)
-    water_score = decision_data.get("watering_score", 0)
+    water_action = decision_data.get("watering_action", "")
+    trend_filter = decision_data.get("trend_filter") or {}
+    is_buy_restricted = (
+        trend_filter.get("status") == "BUY_RESTRICTED"
+        and decision == "HOLD"
+    )
 
-    return_rate = 0.0
-    if user_stock and "return_rate" in user_stock:
-        return_rate = user_stock["return_rate"]
+    return_rate = None
+    if user_stock and user_stock.get("has_user_stock") and user_stock.get("return_rate") is not None:
+        return_rate = float(user_stock["return_rate"])
 
     if intent == "BUY":
-        if decision in ["BUY", "STRONG_BUY"] or buy_score >= 60:
+        if is_buy_restricted:
+            return "현재 데이터상 관망 우세 (MA60/120 역배열 하락추세로 매수 억제)"
+        if decision == "BUY":
             return "현재 데이터상 매수 검토 우세 (지지선 및 수급 개선 확인)"
-        elif buy_score >= 40:
+        elif decision == "AVERAGE":
             return "현재 데이터상 분할 접근 검토 우세"
+        elif decision in ["TAKE_PROFIT", "REDUCE"]:
+            return "현재 데이터상 매수 보류 및 리스크 관리 우세 (매도/비중축소 신호)"
         else:
             return "현재 데이터상 관망 우세 (수급 모멘텀 확인 필요)"
 
     elif intent == "SELL":
-        if return_rate > 20.0 and sell_score >= 40:
+        if decision == "TAKE_PROFIT":
+            return "현재 데이터상 매도/익절 검토 우세 (수익 실현 및 리스크 관리)"
+        elif decision == "REDUCE":
+            return "현재 데이터상 분할 매도/비중축소 검토 우세 (추세 약화 및 하락 리스크)"
+        elif return_rate is not None and return_rate > 20.0 and sell_score >= 40:
             return "현재 데이터상 일부 익절 검토 우세 (수익 구간 리스크 관리)"
-        elif decision in ["SELL", "STRONG_SELL"] or sell_score >= 60:
+        elif sell_score >= 60:
             return "현재 데이터상 매도/익절 검토 우세 (저항선 및 수급 경계)"
         elif sell_score >= 40:
             return "현재 데이터상 분할 매도 검토 우세"
@@ -451,20 +464,26 @@ def determine_action_opinion(intent: Optional[str], decision_data: Dict[str, Any
             return "현재 데이터상 보유 및 관망 우세"
 
     elif intent == "WATERING":
-        if return_rate < -10.0 and (water_score >= 40 or decision == "WATERING"):
-            return "현재 데이터상 분할 추가매수 검토 가능"
-        elif water_score >= 50 or decision == "WATERING":
+        if is_buy_restricted:
+            return "현재 데이터상 물타기 보류 및 관망 우세 (MA60/120 역배열 하락추세로 매수 억제)"
+        if decision == "REDUCE" or water_action in ["추가매수 금지", "비중축소"]:
+            return "현재 데이터상 추가매수 보류 및 비중축소 검토 (하락 리스크 관리)"
+        if decision in ["AVERAGE", "BUY"] or water_action in ["적극적 추가매수 검토", "분할매수"]:
             return "현재 데이터상 분할 추가매수 검토 가능"
         else:
             return "현재 데이터상 관망 우세 (추가 진입 전 지지 확인)"
 
-    if decision in ["BUY", "STRONG_BUY"]:
+    if is_buy_restricted:
+        return "현재 근거 데이터상 관망 우세 (MA60/120 역배열 하락추세로 매수 억제)"
+    if decision == "BUY":
         return "현재 근거 데이터상 긍정 요인 우세 (매수 검토)"
-    elif decision == "WATERING":
+    elif decision == "AVERAGE":
         return "현재 근거 데이터상 분할매수 검토 우세"
-    elif decision in ["SELL", "STRONG_SELL"]:
+    elif decision == "TAKE_PROFIT":
         return "현재 근거 데이터상 매도/익절 검토 우세"
-    
+    elif decision == "REDUCE":
+        return "현재 근거 데이터상 비중축소/매도 검토 우세"
+
     return "현재 근거 데이터상 중립/관망 우세"
 
 
@@ -801,12 +820,14 @@ def _build_intent_aware_facts(
     latest_close = tech_info.get("latest_close", 0)
     ffcs_score = flow_info.get("ffcs_score", 50.0)
     today_action = decision_res.get("decision", "HOLD")
-    rsi_val = tech_info.get("rsi", 50.0)
-    rmi_val = tech_info.get("rmi", 50.0)
+    rsi_val = tech_info.get("rsi")
+    rmi_val = tech_info.get("rmi")
+    rsi_disp = f"{rsi_val:.1f}" if rsi_val is not None else "미확인(결측)"
+    rmi_disp = f"{rmi_val:.1f}" if rmi_val is not None else "미확인(결측)"
 
     flow_core_fact = (
         f"[📊 앱 퀀트 수급 데이터] 종가: {latest_close:,}원 | TODAY ACTION: {today_action} | "
-        f"FFCS: {ffcs_score}점 | RSI: {rsi_val} | RMI: {rmi_val} "
+        f"FFCS: {ffcs_score}점 | RSI: {rsi_disp} | RMI: {rmi_disp} "
         f"[기준일시: {current_time_str} / 출처: QUANT AI 엔진 / 상태: 정상]"
     )
 
@@ -865,30 +886,48 @@ def _build_intent_aware_facts(
     ma5 = tech_info.get("ma5", 0)
     ma20 = tech_info.get("ma20", 0)
     ma60 = tech_info.get("ma60", 0)
-    mfi_val = tech_info.get("mfi", 50.0)
+    mfi_val = tech_info.get("mfi")
+    mfi_disp = f"{mfi_val:.1f}" if mfi_val is not None else "미확인(결측)"
     ma_align = "단기 정배열" if (ma5 >= ma20 >= ma60) else ("단기 역배열" if (ma5 <= ma20 <= ma60) else "이평선 혼조")
-    sup = tech_info.get("support", {}).get("price")
-    res = tech_info.get("resistance", {}).get("price")
-    sup_res_str = f"지지선: {sup:,}원 / 저항선: {res:,}원" if (sup and res) else "지지·저항선 산출 대기"
+    sup = tech_info.get("support_level")
+    if sup is None and isinstance(tech_info.get("support"), dict):
+        sup = tech_info["support"].get("price")
+    res = tech_info.get("resistance_level")
+    if res is None and isinstance(tech_info.get("resistance"), dict):
+        res = tech_info["resistance"].get("price")
+    sup_res_str = f"지지선: {int(sup):,}원 / 저항선: {int(res):,}원" if (sup is not None and res is not None) else "지지·저항선 산출 대기"
 
     tech_detail_fact = (
-        f"[📈 기술적 모멘텀 및 지표] RSI(14): {rsi_val} | RMI: {rmi_val} | MFI: {mfi_val} | "
+        f"[📈 기술적 모멘텀 및 지표] RSI(14): {rsi_disp} | RMI: {rmi_disp} | MFI: {mfi_disp} | "
         f"이동평균: {ma_align} (MA5: {ma5:,}원 / MA20: {ma20:,}원 / MA60: {ma60:,}원) | {sup_res_str} "
         f"[출처: QUANT 기술분석엔진 / 상태: 정상]"
     )
 
     # 8. 리스크 팩트 (RISK_ANALYSIS)
-    risk_res = tech_info.get("risk_analysis", {})
-    atr_14 = risk_res.get("atr_14", 0)
-    atr_pct = risk_res.get("atr_pct", 0.0)
-    mdd = risk_res.get("drawdown_from_high_pct", 0.0)
-    risk_st = risk_res.get("risk_state", "NORMAL")
-    trend_f = decision_res.get("trend_filter", {}).get("triggered", False)
+    risk_res = tech_info.get("risk_analysis", {}) or {}
+    atr_14 = risk_res.get("atr_14")
+    atr_pct = risk_res.get("atr_pct")
+    mdd = risk_res.get("drawdown_from_high_pct")
+    risk_st = risk_res.get("risk_state") or "미확인(결측)"
+    tf_dict = decision_res.get("trend_filter") or {}
+    tf_status = tf_dict.get("status", "NORMAL")
+    tf_active = bool(tf_dict.get("active", False))
+    if tf_status == "BUY_RESTRICTED":
+        tf_label = "작동(매수 억제)"
+    elif tf_status == "ALLOWED_BY_EXCEPTION":
+        tf_label = "역배열 감지(예외 허용)"
+    elif tf_active:
+        tf_label = "역배열 감지(비매수 통과)"
+    else:
+        tf_label = "미작동"
+
+    atr_str = f"{int(atr_14):,}원 ({float(atr_pct):.1f}%)" if (atr_14 is not None and atr_pct is not None) else "미확인(결측)"
+    mdd_str = f"{float(mdd):.1f}%" if mdd is not None else "미확인(결측)"
 
     risk_fact = (
-        f"[⚠️ 리스크 및 변동성 지표] 변동성(ATR): {atr_14:,}원 ({atr_pct:.1f}%) | "
-        f"고점 대비 낙폭: {mdd:.1f}% | 리스크 상태: {risk_st} | "
-        f"추세역행 필터: {'작동(추가매수 억제)' if trend_f else '미작동'} "
+        f"[⚠️ 리스크 및 변동성 지표] 변동성(ATR): {atr_str} | "
+        f"고점 대비 낙폭: {mdd_str} | 리스크 상태: {risk_st} | "
+        f"추세역행 필터: {tf_label} "
         f"[출처: QUANT 리스크관리엔진 / 상태: 정상]"
     )
 
@@ -987,7 +1026,8 @@ def _build_intent_aware_summary(
     ffcs_score = flow_info.get("ffcs_score", 50.0)
     today_action = decision_res.get("decision", "HOLD")
     rsi_val = tech_info.get("rsi", 50.0)
-    rmi_val = tech_info.get("rmi", 50.0)
+    rmi_val = tech_info.get("rmi")
+    rmi_str = f"{rmi_val:.1f}" if rmi_val is not None else "미확인(결측)"
     flow_state = flow_info.get("flow_state", "NEUTRAL")
     cycle_stage = flow_info.get("cycle_stage", "중립")
     f_dir = flow_info.get("foreign_direction", "중립")
@@ -1017,10 +1057,12 @@ def _build_intent_aware_summary(
     fiscal_period = primary_fund.get("fiscal_period", "최근 확정연도")
 
     # 리스크 변수
-    risk_res = tech_info.get("risk_analysis", {})
-    atr_pct = risk_res.get("atr_pct", 0.0)
-    mdd = risk_res.get("drawdown_from_high_pct", 0.0)
-    risk_st = risk_res.get("risk_state", "NORMAL")
+    risk_res = tech_info.get("risk_analysis", {}) or {}
+    atr_pct = risk_res.get("atr_pct")
+    mdd = risk_res.get("drawdown_from_high_pct")
+    risk_st = risk_res.get("risk_state") or "미확인(결측)"
+    atr_pct_str = f"{float(atr_pct):.1f}%" if atr_pct is not None else "미확인(결측)"
+    mdd_str = f"{float(mdd):.1f}%" if mdd is not None else "미확인(결측)"
 
     # GENERAL_SUMMARY는 기존 종합 리포트 형식 보존
     if primary_intent == "GENERAL_SUMMARY" or ticker == "MARKET":
@@ -1067,15 +1109,15 @@ def _build_intent_aware_summary(
 
     elif primary_intent == "TECH_RSI_RMI":
         rsi_zone = "과열권" if rsi_val >= 70 else ("침체/과매도권" if rsi_val <= 30 else "중립권")
-        ans_a = f"RSI 및 RMI 기술적 모멘텀 진단 결과, 단기 RSI는 [{rsi_zone}], 중기 RMI는 [{rmi_val:.1f}] 구간에 위치합니다.{inline_citations}"
+        ans_a = f"RSI 및 RMI 기술적 모멘텀 진단 결과, 단기 RSI는 [{rsi_zone}], 중기 RMI는 [{rmi_str}] 구간에 위치합니다.{inline_citations}"
         reasons_b = f"1) 단기 모멘텀 지표 RSI({rsi_val:.1f})는 {rsi_zone}이며, 2) 이동평균선 배열은 {ma_align} 상태로 기술적 추세를 형성하고 있습니다."
         signal_c = f"보조 신호: {cross_sub}"
         base_summary = f"{ans_a}\n• 핵심 근거: {reasons_b}\n• 점검 사항: {signal_c}"
 
     elif primary_intent == "RISK_ANALYSIS":
-        primary_risk = "지표 간 방향성 충돌" if cross_val.get("conflict_detected") else ("하방 가격 변동성" if mdd <= -10 else "단기 수급 이탈")
+        primary_risk = "지표 간 방향성 충돌" if cross_val.get("conflict_detected") else ("하방 가격 변동성" if (mdd is not None and mdd <= -10) else "단기 수급 이탈")
         ans_a = f"현재 데이터상 식별된 주요 위험 요인은 [{primary_risk}]이며, 종합 리스크 수준은 [{risk_st}] 상태입니다.{inline_citations}"
-        reasons_b = f"1) 변동성 지표(ATR {atr_pct:.1f}%) 및 최근 고점 대비 낙폭({mdd:.1f}%). 2) {cross_sub}"
+        reasons_b = f"1) 변동성 지표(ATR {atr_pct_str}) 및 최근 고점 대비 낙폭({mdd_str}). 2) {cross_sub}"
         signal_c = "대응 가이드: 단기 가격 변동성을 감안하여 일시 진입을 피하고 분할 접근 및 손절선 관리가 요구됩니다."
         base_summary = f"{ans_a}\n• 핵심 근거: {reasons_b}\n• 점검 사항: {signal_c}"
 
@@ -1136,7 +1178,7 @@ def _build_intent_aware_summary(
         elif sec == "FLOW_SMART_MONEY":
             sec_signals.append(f"기관 5일 누적 수급은 {i5_net:+,}억원")
         elif sec == "TECH_RSI_RMI":
-            sec_signals.append(f"기술 지표는 RSI {rsi_val:.1f} / RMI {rmi_val:.1f}")
+            sec_signals.append(f"기술 지표는 RSI {rsi_val:.1f} / RMI {rmi_str}")
         elif sec == "RISK_ANALYSIS":
             sec_signals.append(f"리스크 상태는 '{risk_st}'")
         elif sec == "FUNDAMENTAL_VALUATION":
@@ -1255,7 +1297,7 @@ def _build_intent_aware_analysis(
 
     # 4. 수급/기술 vs 재무 충돌/정합성 진단 문단 (F8C-2)
     if primary_fund.get("has_deficit"):
-        if today_action in ["BUY", "STRONG_BUY", "AVERAGE"] or ffcs_score >= 60:
+        if today_action in ["BUY", "AVERAGE"] or ffcs_score >= 60:
             deficit_reason = f"적자/손실({primary_fund.get('e_desc')})" if primary_fund.get("has_loss") else "음수 ROE"
             conflict_msg = (
                 "⚠️ [수급-재무 충돌 주의]: 단기 수급 모멘텀은 긍정적이나, "
@@ -1264,14 +1306,14 @@ def _build_intent_aware_analysis(
             )
             paragraphs.append(f"• [지표 상충 진단]: {conflict_msg}")
     elif primary_fund.get("is_profitable"):
-        if today_action in ["REDUCE", "STRONG_SELL", "HOLD"] or ffcs_score < 45:
+        if today_action in ["REDUCE", "TAKE_PROFIT", "HOLD"] or ffcs_score < 45:
             split_msg = (
                 "💡 [재무-수급 분리 진단]: 기업의 본질적 재무 품질 및 이익 창출력은 견고하나, "
                 "단기 외국인·기관 수급 유출 또는 기술적 조정 구간에 위치해 있습니다. "
                 "무리한 조기 진입보다는 수급 턴어라운드 및 지지선 안착을 확인한 후 분할 접근이 유리합니다."
             )
             paragraphs.append(f"• [지표 분리 진단]: {split_msg}")
-        elif today_action in ["BUY", "STRONG_BUY", "AVERAGE"] or ffcs_score >= 55:
+        elif today_action in ["BUY", "AVERAGE"] or ffcs_score >= 55:
             harmony_msg = "✅ [수급-재무 동반 양호]: 흑자 실적 기반의 안정적 재무품질과 함께 단기 수급 모멘텀이 긍정적으로 부합하고 있습니다."
             paragraphs.append(f"• [수급-재무 정합성]: {harmony_msg}")
 
@@ -1384,7 +1426,29 @@ def generate_grounded_qna_answer(
 
     if has_flow_data:
         df = flow_data["df"]
-        res_full = analyze_stock_decision(df)
+        # P0-2: 보유 종목의 검증된 수익률이 있으면 판단 함수 호출 전에 산출·전달 (미보유/검증 불가 시 0.0 유지, 임의 생성 금지)
+        decision_return_rate = 0.0
+        if has_user_stock and not df.empty:
+            avg_p = float(user_stock_db.get("avg_price", 0) or 0)
+            qty = int(user_stock_db.get("quantity", 0) or 0)
+            latest_close_raw = df.iloc[-1].get("close_price") if "close_price" in df.columns else None
+            if avg_p > 0 and latest_close_raw is not None and float(latest_close_raw) > 0:
+                curr_p = float(latest_close_raw)
+                invested = avg_p * qty
+                eval_amt = curr_p * qty
+                profit_loss = eval_amt - invested
+                decision_return_rate = ((curr_p - avg_p) / avg_p) * 100.0
+
+                user_stock_info["current_price"] = curr_p
+                user_stock_info["eval_amount"] = eval_amt
+                user_stock_info["profit_loss"] = profit_loss
+                user_stock_info["return_rate"] = decision_return_rate
+
+        res_full = analyze_stock_decision(
+            df,
+            return_rate=decision_return_rate,
+            asset_type=asset_type
+        )
         decision_res = res_full.get("decision", {})
         tech_info = res_full.get("technical_analysis", {})
         flow_info = res_full.get("flow_analysis", {})
@@ -1392,21 +1456,6 @@ def generate_grounded_qna_answer(
 
         # Cross Analysis 산출
         cross_analysis = analyze_cross_indicators(flow_info, tech_info, None, decision_res)
-
-        # 보유 종목일 경우 평가액 & 수익률 계산
-        if has_user_stock:
-            curr_p = tech_info.get("latest_close", user_stock_db.get("avg_price", 0))
-            avg_p = user_stock_db.get("avg_price", 0)
-            qty = user_stock_db.get("quantity", 0)
-            invested = avg_p * qty
-            eval_amt = curr_p * qty
-            profit_loss = eval_amt - invested
-            ret_rate = ((curr_p - avg_p) / avg_p) * 100.0 if avg_p > 0 else 0.0
-
-            user_stock_info["current_price"] = curr_p
-            user_stock_info["eval_amount"] = eval_amt
-            user_stock_info["profit_loss"] = profit_loss
-            user_stock_info["return_rate"] = ret_rate
     
     if not user_stock_info:
         user_stock_info = {

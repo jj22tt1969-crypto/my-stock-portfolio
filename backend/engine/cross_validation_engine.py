@@ -145,7 +145,7 @@ def analyze_cross_indicators(
 
     ffcs = flow_analysis.get("ffcs_score", 50.0)
     rsi = technical_analysis.get("rsi", 50.0)
-    rmi = technical_analysis.get("rmi", 50.0)
+    rmi = technical_analysis.get("rmi")
     
     def get_direction(val, high_th=55.0, low_th=45.0):
         if val is None: return "NEUTRAL", "➡️ 중립"

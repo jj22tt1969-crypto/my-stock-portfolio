@@ -2331,16 +2331,16 @@ function interpretMomentumStatus(tech) {
         return { status: "기술 지표 데이터 부족", summary: "", rsiVal: 50 };
     }
 
-    const rsiVal = tech.rsi !== undefined ? tech.rsi : 50;
-    const rmiVal = tech.rmi !== undefined ? tech.rmi : 50;
-    const mfiVal = tech.mfi !== undefined ? tech.mfi : 50;
+    const rsiVal = tech.rsi != null ? Number(tech.rsi) : 50;
+    const rmiVal = tech.rmi != null ? Number(tech.rmi) : null;
+    const mfiVal = tech.mfi != null ? Number(tech.mfi) : null;
 
     let summary = "";
-    if (rsiVal >= 65 || rmiVal >= 65) {
+    if (rsiVal >= 65 || (rmiVal !== null && rmiVal >= 65)) {
         summary = "RSI 지표 단기 과열 구간 진입";
-    } else if (rsiVal <= 38 || rmiVal <= 38) {
+    } else if (rsiVal <= 38 || (rmiVal !== null && rmiVal <= 38)) {
         summary = "RSI 과매도 구간 기술적 반등 기댓값 유효";
-    } else if (rsiVal >= 50 && rmiVal >= 50) {
+    } else if (rsiVal >= 50 && (rmiVal === null || rmiVal >= 50)) {
         summary = "상승 모멘텀 양호 유지";
     } else {
         summary = "기술적 모멘텀 약화";
@@ -2477,9 +2477,9 @@ function renderComprehensiveReport(resData) {
     // ② 기술적 상태 (RSI·RMI·이평선·볼린저)
     const techTextEl = document.getElementById('compTechText');
     if (techTextEl) {
-        const rsi = tech.rsi !== undefined ? tech.rsi.toFixed(1) : "-";
-        const rmi = tech.rmi !== undefined ? tech.rmi.toFixed(1) : "-";
-        const mfi = tech.mfi !== undefined ? tech.mfi.toFixed(1) : "중립";
+        const rsi = tech.rsi != null ? Number(tech.rsi).toFixed(1) : "-";
+        const rmi = tech.rmi != null ? Number(tech.rmi).toFixed(1) : "미확인";
+        const mfi = tech.mfi != null ? Number(tech.mfi).toFixed(1) : "미확인";
         techTextEl.innerHTML = `• <strong>RSI / RMI / MFI:</strong> RSI(${rsi}) | RMI(${rmi}) | MFI(${mfi})<br>• <strong>기술 모멘텀:</strong> ${momRes.status}<br>• <strong>볼린저 / 추세:</strong> ${bollStr} | ${trendRes.trend}`;
     }
 
@@ -2555,9 +2555,9 @@ function renderComprehensiveReport(resData) {
     const bMa60 = document.getElementById('badgeMa60');
     const bMa120 = document.getElementById('badgeMa120');
 
-    if (bRsi) bRsi.innerText = `RSI: ${tech.rsi !== undefined ? tech.rsi.toFixed(1) : '-'}`;
-    if (bRmi) bRmi.innerText = `RMI: ${tech.rmi !== undefined ? tech.rmi.toFixed(1) : '-'}`;
-    if (bMfi) bMfi.innerText = `MFI: ${tech.mfi !== undefined ? tech.mfi.toFixed(1) : '중립'}`;
+    if (bRsi) bRsi.innerText = `RSI: ${tech.rsi != null ? Number(tech.rsi).toFixed(1) : '-'}`;
+    if (bRmi) bRmi.innerText = `RMI: ${tech.rmi != null ? Number(tech.rmi).toFixed(1) : '미확인'}`;
+    if (bMfi) bMfi.innerText = `MFI: ${tech.mfi != null ? Number(tech.mfi).toFixed(1) : '미확인'}`;
     if (bBoll) bBoll.innerText = `Bollinger: ${tech.bollinger_position || '중앙'}`;
     if (bMa60) bMa60.innerText = `MA60: ${tech.sma_60 ? tech.sma_60.toLocaleString() + '원' : (tech.ma60 ? tech.ma60.toLocaleString() + '원' : '-')}`;
     if (bMa120) bMa120.innerText = `MA120: ${tech.sma_120 ? tech.sma_120.toLocaleString() + '원' : '-'}`;
@@ -2957,8 +2957,8 @@ function renderCrossAnalysis(crossData) {
         if (rsiDirEl) rsiDirEl.innerText = ind.rsi.label;
     }
     if (ind.rmi) {
-        if (rmiValEl) rmiValEl.innerText = ind.rmi.val.toFixed(1);
-        if (rmiDirEl) rmiDirEl.innerText = ind.rmi.label;
+        if (rmiValEl) rmiValEl.innerText = ind.rmi.val != null ? Number(ind.rmi.val).toFixed(1) : "미확인";
+        if (rmiDirEl) rmiDirEl.innerText = ind.rmi.val != null ? ind.rmi.label : "➡️ 미확인";
     }
 
     if (reasonListEl) {
@@ -5554,8 +5554,8 @@ async function ftSelectStock(ticker, name, assetType) {
         const ffcs = typeof flow.ffcs_score !== 'undefined' ? Number(flow.ffcs_score).toFixed(1) : '-';
         setEl('ftAnalysisFCS', `FCS: ${fcs} / FFCS: ${ffcs}`);
 
-        const rsi = typeof tech.rsi !== 'undefined' ? Number(tech.rsi).toFixed(1) : '-';
-        const rmi = typeof tech.rmi !== 'undefined' ? Number(tech.rmi).toFixed(1) : '-';
+        const rsi = tech.rsi != null ? Number(tech.rsi).toFixed(1) : '-';
+        const rmi = tech.rmi != null ? Number(tech.rmi).toFixed(1) : '미확인';
         setEl('ftAnalysisRSI', `RSI: ${rsi} / RMI: ${rmi}`);
 
         const smartScore = (smart && typeof smart.score !== 'undefined') ? smart.score : '-';
@@ -5569,7 +5569,7 @@ async function ftSelectStock(ticker, name, assetType) {
             `MA60: ${ma60v} / MA120: ${ma120v}` +
             (isMaDown ? ' <span style="color:#f87171;font-size:10px;">⚠ 역배열</span>' : '')
         );
-        const timingSignal = (timing && timing.timing_signal) ? timing.timing_signal : '-';
+        const timingSignal = (timing && (timing.timing_signal || timing.badge_class)) ? (timing.timing_signal || timing.badge_class) : '-';
         const crossStatus = (cross && cross.status_label) ? cross.status_label : '-';
         setEl('ftAnalysisTiming', `${timingSignal} / ${crossStatus}`);
 
