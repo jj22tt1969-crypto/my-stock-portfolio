@@ -197,7 +197,10 @@ def test_market_pipeline(ticker: str = Query("005930", description="종목코드
         }
 
     df = flow_data["df"]
-    decision_data = analyze_stock_decision(df)
+    m_info_pipe = search_stock_or_etf(ticker_code)
+    p_asset = m_info_pipe[0].get("asset_type", "STOCK") if m_info_pipe else "STOCK"
+    p_market = m_info_pipe[0].get("market", "KOSPI") if m_info_pipe else "KOSPI"
+    decision_data = analyze_stock_decision(df, market=p_market, asset_type=p_asset, ticker=ticker_code, name=name)
     news_data = fetch_stock_news(ticker_code, name, count=3)
 
     return {
@@ -281,7 +284,10 @@ def analyze_decision(
         return_rate=return_rate, 
         benchmark_df=benchmark_df, 
         market=market, 
-        asset_type=asset_type
+        asset_type=asset_type,
+        ticker=ticker_code,
+        name=name,
+        has_position=(return_rate != 0.0),
     )
 
     cross_res = analyze_cross_indicators(

@@ -203,7 +203,11 @@ def record_signal_snapshot(
 
     # Safe Extraction: Missing -> None/NULL (No false 0 / 50 defaults)
     data_as_of = analysis_data.get("data_as_of") or (meta.get("updated_at") if isinstance(meta, dict) else None) or flow.get("last_updated")
-    formula_version = None
+    try:
+        from backend.engine.decision_engine import get_active_decision_engine_version
+        formula_version = dec.get("engine_version") or get_active_decision_engine_version()
+    except Exception:
+        formula_version = dec.get("engine_version")
 
     buy_score = safe_float(dec.get("buy_score"))
     sell_score = safe_float(dec.get("sell_score"))

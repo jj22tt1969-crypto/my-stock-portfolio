@@ -16,7 +16,8 @@ from backend.engine.decision_engine import (
     calculate_sell_score,
     calculate_watering_score,
     make_final_decision,
-    apply_conditional_trend_filter
+    apply_conditional_trend_filter,
+    apply_v2_decision_policy,
 )
 
 logger = logging.getLogger(__name__)
@@ -262,6 +263,26 @@ def analyze_quant_candidate(cand: Dict[str, Any]) -> Dict[str, Any]:
     water_info = calculate_watering_score(flow_info_for_decision, tech_res)
     decision_res = make_final_decision(buy_info, sell_info, water_info, flow_info_for_decision, tech_res)
 
+    # STEP 5: 추천 종목 TODAY ACTION도 조건부 추세필터 + V2 정책과 정합화 (V1 복구 스위치 자동 연동)
+    filter_res = apply_conditional_trend_filter(df_chart, decision_res, flow_info_for_decision, tech_res, None)
+    decision_res["original_decision"] = filter_res["original_decision"]
+    decision_res["filtered_decision"] = filter_res["final_decision"]
+    decision_res["decision"] = filter_res["final_decision"]
+    decision_res["trend_filter"] = filter_res["trend_filter"]
+    decision_res = apply_v2_decision_policy(
+        df=df_chart,
+        final_info=decision_res,
+        flow_res=flow_info_for_decision,
+        tech_res=tech_res,
+        timing_res=None,
+        ticker=ticker,
+        name=name,
+        asset_type=asset_type,
+        return_rate=0.0,
+        has_position=False,
+        allow_live_tradability_fetch=True,
+    )
+
     today_action = decision_res.get("decision", "HOLD")
     today_action_desc = decision_res.get("decision_desc", "관망")
 
@@ -288,7 +309,10 @@ def analyze_quant_candidate(cand: Dict[str, Any]) -> Dict[str, Any]:
     flow_p = cand.get("flow_pattern", "MIXED")
     flow_t = cand.get("flow_tier", "TIER_C")
 
-    if flow_p == "DETERIORATING" or rsi_latest >= 75.0:
+    if today_action == "EXECUTION_BLOCKED":
+        short_grade = "EXCLUDE"
+        short_reasons.append("실제 거래정지 확인 — 매수·추천 제외")
+    elif flow_p == "DETERIORATING" or rsi_latest >= 75.0:
         short_grade = "EXCLUDE"
         if flow_p == "DETERIORATING":
             short_reasons.append("최근 단기 수급 악화 유출")
@@ -309,7 +333,10 @@ def analyze_quant_candidate(cand: Dict[str, Any]) -> Dict[str, Any]:
     mid_reasons = []
 
     # 역배열/하락추세 또는 과열 시 STRONG_CANDIDATE 금지
-    if trend_6m < -15.0 or (ma60_val < ma120_val * 0.90) or flow_p == "DETERIORATING":
+    if today_action == "EXECUTION_BLOCKED":
+        mid_grade = "EXCLUDE"
+        mid_reasons.append("실제 거래정지 확인 — 매수·추천 제외")
+    elif trend_6m < -15.0 or (ma60_val < ma120_val * 0.90) or flow_p == "DETERIORATING":
         mid_grade = "EXCLUDE"
         if trend_6m < -15.0:
             mid_reasons.append(f"6개월 추세 하락({trend_6m}%) 위험")

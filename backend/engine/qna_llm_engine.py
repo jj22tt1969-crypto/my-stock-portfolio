@@ -425,6 +425,8 @@ def determine_action_opinion(intent: Optional[str], decision_data: Dict[str, Any
     실제 Decision Engine Action 5종(BUY, HOLD, AVERAGE, TAKE_PROFIT, REDUCE) 및 추세필터 억제 상태와 정합화합니다.
     """
     decision = decision_data.get("decision", "HOLD")
+    if decision == "EXECUTION_BLOCKED" or decision_data.get("tradability_status") == "TRADING_HALTED":
+        return "거래정지 종목 — 신규 매수·물타기 전면 금지 및 매도 실행 불가 (거래재개 공시 확인 전 매매 제한)"
     sell_score = decision_data.get("sell_score", 0)
     water_action = decision_data.get("watering_action", "")
     trend_filter = decision_data.get("trend_filter") or {}
@@ -466,9 +468,12 @@ def determine_action_opinion(intent: Optional[str], decision_data: Dict[str, Any
     elif intent == "WATERING":
         if is_buy_restricted:
             return "현재 데이터상 물타기 보류 및 관망 우세 (MA60/120 역배열 하락추세로 매수 억제)"
+        v2_meta = decision_data.get("v2_meta") or {}
+        if decision == "HOLD" and v2_meta.get("changed_from_v1"):
+            return "현재 데이터상 물타기 보류 및 관망 우세 (V2 위험통제로 추가매수 억제)"
         if decision == "REDUCE" or water_action in ["추가매수 금지", "비중축소"]:
             return "현재 데이터상 추가매수 보류 및 비중축소 검토 (하락 리스크 관리)"
-        if decision in ["AVERAGE", "BUY"] or water_action in ["적극적 추가매수 검토", "분할매수"]:
+        if decision in ["AVERAGE", "BUY"] or (decision != "HOLD" and water_action in ["적극적 추가매수 검토", "분할매수"]):
             return "현재 데이터상 분할 추가매수 검토 가능"
         else:
             return "현재 데이터상 관망 우세 (추가 진입 전 지지 확인)"
@@ -1444,10 +1449,32 @@ def generate_grounded_qna_answer(
                 user_stock_info["profit_loss"] = profit_loss
                 user_stock_info["return_rate"] = decision_return_rate
 
+        qna_market = (user_stock_db.get("market") if user_stock_db else None) or "KOSPI"
+        if not user_stock_db:
+            try:
+                from backend.engine.krx_loader import search_stock_or_etf
+                m_found = search_stock_or_etf(ticker)
+                if m_found:
+                    qna_market = m_found[0].get("market", "KOSPI")
+            except Exception:
+                pass
+        qna_benchmark_df = None
+        if str(asset_type).upper() != "ETF":
+            try:
+                from backend.data.market_collector import fetch_market_index_history
+                qna_benchmark_df = fetch_market_index_history(qna_market, count=180)
+            except Exception:
+                qna_benchmark_df = None
+
         res_full = analyze_stock_decision(
             df,
             return_rate=decision_return_rate,
-            asset_type=asset_type
+            benchmark_df=qna_benchmark_df,
+            market=qna_market,
+            asset_type=asset_type,
+            ticker=ticker,
+            name=name,
+            has_position=has_user_stock,
         )
         decision_res = res_full.get("decision", {})
         tech_info = res_full.get("technical_analysis", {})

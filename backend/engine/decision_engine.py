@@ -1,8 +1,21 @@
+import os
+import logging
 import pandas as pd
 import numpy as np
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 from backend.engine.flow_engine import analyze_stock_flow
 from backend.engine.technical_engine import calculate_technical_indicators
+
+logger = logging.getLogger(__name__)
+
+# STEP 5: V2 기본 매매판단 엔진 전환 (장애 시 DECISION_ENGINE_VERSION=V1 로 즉시 V1 복구)
+DEFAULT_DECISION_ENGINE_VERSION: str = "V2"
+
+
+def get_active_decision_engine_version() -> str:
+    """활성 매매판단 엔진 버전 반환 ('V2' 기본, 환경변수 DECISION_ENGINE_VERSION=V1 시 V1 복구)."""
+    val = (os.getenv("DECISION_ENGINE_VERSION") or DEFAULT_DECISION_ENGINE_VERSION).strip().upper()
+    return "V1" if val == "V1" else "V2"
 
 def calculate_buy_score(flow_res: Dict[str, Any], tech_res: Dict[str, Any]) -> Dict[str, Any]:
     """
@@ -429,15 +442,194 @@ def apply_conditional_trend_filter(
     }
 
 
+def apply_v2_decision_policy(
+    df: Optional[pd.DataFrame],
+    final_info: Dict[str, Any],
+    flow_res: Dict[str, Any],
+    tech_res: Dict[str, Any],
+    timing_res: Optional[Dict[str, Any]],
+    *,
+    ticker: str = "",
+    name: str = "",
+    asset_type: str = "STOCK",
+    return_rate: float = 0.0,
+    has_position: bool = False,
+    allow_live_tradability_fetch: bool = True,
+    tradability_info: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    STEP 5: V2 매매판단 정책(P1 + P2 + V2 주식 복합반증 가드 + ETF 정책 B + 거래정지 차단) 적용.
+    - DECISION_ENGINE_VERSION=V1 설정 시 기존 V1 판단을 그대로 반환(즉시 복구 보장).
+    - 기존 Buy/Sell/Watering Score와 V1 판단(v1_decision)은 보존.
+    - 예외 발생 시 V1 결과로 안전 폴백(런타임 장애 방지).
+    """
+    v1_decision = str(final_info.get("decision", "HOLD"))
+    active_ver = get_active_decision_engine_version()
+    final_info["v1_decision"] = v1_decision
+
+    if active_ver == "V1":
+        final_info["engine_version"] = "V1"
+        return final_info
+
+    try:
+        from backend.engine.decision_shadow_p1_engine import evaluate_p1_shadow_decision
+        from backend.engine.decision_shadow_p2_engine import evaluate_p2_shadow_decision
+        from backend.engine.decision_shadow_p2_policy_v2 import (
+            PURPOSE_UNKNOWN,
+            V2_EXEC_BLOCKED,
+            V2_EXEC_DATA_INVALID,
+            evaluate_p2_shadow_policy_v2,
+        )
+
+        # ticker 미전달 호출에서는 불필요한 외부 거래상태 조회 비활성화
+        live_fetch = bool(allow_live_tradability_fetch and str(ticker or "").strip())
+
+        p1_res = evaluate_p1_shadow_decision(
+            df=df,
+            flow_res=flow_res,
+            tech_res=tech_res,
+            timing_res=timing_res,
+            legacy_decision_res=final_info,
+            return_rate=return_rate,
+            has_position=has_position,
+        )
+        p2_res = evaluate_p2_shadow_decision(
+            ticker=ticker or "",
+            name=name or "",
+            df=df,
+            flow_res=flow_res,
+            tech_res=tech_res,
+            timing_res=timing_res,
+            legacy_decision_res=final_info,
+            asset_type=asset_type,
+            return_rate=return_rate,
+            has_position=has_position,
+            p1_shadow_res=p1_res,
+            tradability_info=tradability_info,
+            allow_live_tradability_fetch=live_fetch,
+        )
+        v2_res = evaluate_p2_shadow_policy_v2(
+            ticker=ticker or "",
+            name=name or "",
+            df=df,
+            flow_res=flow_res,
+            tech_res=tech_res,
+            timing_res=timing_res,
+            legacy_decision_res=final_info,
+            asset_type=asset_type,
+            return_rate=return_rate,
+            has_position=has_position,
+            p1_shadow_res=p1_res,
+            p2_shadow_res=p2_res,
+            tradability_info=tradability_info,
+            investment_purpose=PURPOSE_UNKNOWN,
+            allow_live_tradability_fetch=False,
+        )
+
+        tv2 = v2_res.get("tradability_v2") or {}
+        stock_v2 = v2_res.get("stock_policy_c_v2")
+        etf_v2 = v2_res.get("etf_policy_bc_v2")
+
+        exec_status = tv2.get("v2_execution_status")
+        trad_status = tv2.get("v2_tradability_status")
+        v2_reason_text = ""
+        v2_reason_codes: List[str] = list(p2_res.get("reason_codes") or [])
+
+        if exec_status == V2_EXEC_BLOCKED:
+            v2_action = V2_EXEC_BLOCKED
+            v2_reason_text = p2_res.get("p2_opinion") or "실제 거래정지 확인 — 신규 매수·물타기 전면 금지 및 매도 실행 불가"
+            v2_reason_codes.extend(tv2.get("safety_flags") or [])
+        elif exec_status == V2_EXEC_DATA_INVALID:
+            v2_action = "HOLD" if v1_decision in ("BUY", "AVERAGE") else v1_decision
+            v2_reason_text = p2_res.get("p2_opinion") or "시세 데이터 이상 확인 — 매수·물타기 보류"
+            v2_reason_codes.extend(tv2.get("safety_flags") or [])
+        elif str(asset_type).upper() == "ETF" and etf_v2 is not None:
+            if etf_v2.get("rule_applicability") == "NOT_APPLICABLE":
+                v2_action = v1_decision
+                v2_reason_text = ""
+            else:
+                # 실사용 ETF 기본: 저변동 대표·배당지수 일관 완화(Policy B), 고변동 테마·급락 지수 억제 유지
+                pol_b = etf_v2.get("policy_b_low_vol_relaxed") or {}
+                v2_action = str(pol_b.get("candidate_action") or p2_res.get("shadow_action") or v1_decision)
+                v2_reason_text = str(pol_b.get("reason") or p2_res.get("p2_opinion") or "")
+        elif stock_v2 is not None:
+            v2_action = str(stock_v2.get("v2_action") or p2_res.get("shadow_action") or v1_decision)
+            v2_reason_codes.extend(stock_v2.get("guard_reason_codes") or [])
+            if stock_v2.get("triggered") and stock_v2.get("reasons"):
+                v2_reason_text = str(stock_v2["reasons"][0])
+            elif v2_action != v1_decision:
+                v2_reason_text = str(p2_res.get("p2_opinion") or "")
+        else:
+            v2_action = str(p2_res.get("shadow_action") or v1_decision)
+
+        # 최종 판단 및 근거 반영 (기존 점수 보존)
+        final_info["engine_version"] = "V2"
+        final_info["decision"] = v2_action
+        final_info["filtered_decision"] = v2_action
+        final_info["tradability_status"] = trad_status
+        final_info["execution_feasibility"] = exec_status
+
+        desc_map = {
+            "BUY": "매수 검토",
+            "AVERAGE": "분할 매수(물타기)",
+            "HOLD": "관망 (V2 위험통제)" if v2_action != v1_decision else final_info.get("decision_desc", "보유 (관망)"),
+            "TAKE_PROFIT": "일부 익절",
+            "REDUCE": "비중 축소",
+            "EXECUTION_BLOCKED": "거래정지 (매매실행 불가)",
+        }
+        if v2_action != v1_decision:
+            final_info["decision_desc"] = desc_map.get(v2_action, final_info.get("decision_desc", "보유 (관망)"))
+            if v2_action == "EXECUTION_BLOCKED":
+                final_info["watering_action"] = "거래정지 (매매불가)"
+            elif v2_action == "HOLD" and v1_decision in ("BUY", "AVERAGE"):
+                final_info["watering_action"] = "물타기 보류 (V2 위험통제)"
+            if v2_reason_text:
+                existing_reasons = list(final_info.get("ai_reasons") or [])
+                tag = f"[V2 위험통제] {v2_reason_text}"
+                if tag not in existing_reasons:
+                    final_info["ai_reasons"] = [tag] + existing_reasons[:4]
+        elif str(asset_type).upper() == "ETF" and etf_v2 is not None and etf_v2.get("rule_applicability") == "NOT_APPLICABLE":
+            note_na = "[ETF 안내] 주식·채권혼합형 등 전용 규칙 미적용(NOT_APPLICABLE) — 기존 판단 유지(매수 안전 보장 아님)"
+            existing_reasons = list(final_info.get("ai_reasons") or [])
+            if note_na not in existing_reasons:
+                final_info["ai_reasons"] = existing_reasons + [note_na]
+
+        final_info["v2_meta"] = {
+            "engine_version": "V2",
+            "v1_decision": v1_decision,
+            "p1_action": p1_res.get("shadow_action"),
+            "p2_action": p2_res.get("shadow_action"),
+            "v2_action": v2_action,
+            "changed_from_v1": v2_action != v1_decision,
+            "tradability_status": trad_status,
+            "execution_feasibility": exec_status,
+            "etf_category": (etf_v2.get("etf_category") if etf_v2 else "STOCK"),
+            "rule_applicability": (etf_v2.get("rule_applicability") if etf_v2 else p2_res.get("rule_applicability")),
+            "reason_codes": list(dict.fromkeys(v2_reason_codes)),
+        }
+        return final_info
+    except Exception as e:
+        logger.warning(f"[DecisionEngine] V2 evaluation fallback to V1 for {ticker or name}: {type(e).__name__}: {e}")
+        final_info["engine_version"] = "V1_FALLBACK"
+        return final_info
+
+
 def analyze_stock_decision(
     df: pd.DataFrame, 
     return_rate: float = 0.0,
     benchmark_df: Any = None,
     market: str = "KOSPI",
-    asset_type: str = "STOCK"
+    asset_type: str = "STOCK",
+    ticker: str = "",
+    name: str = "",
+    has_position: bool = False,
+    allow_live_tradability_fetch: bool = True,
+    tradability_info: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    단일 종목 통합 수급+기술적 분석+의사결정 판단 메인 함수 (5차 조건부 추세필터 탑재)
+    단일 종목 통합 수급+기술적 분석+의사결정 판단 메인 함수
+    - 기본 V2 정책(P1+P2+V2 주식/ETF/거래정지 가드레일) 적용
+    - DECISION_ENGINE_VERSION=V1 설정 시 기존 V1(5차 조건부 추세필터) 즉시 복구
     """
     if df.empty or len(df) < 5:
         return {"data_available": False, "error": "분석 데이터가 부족합니다."}
@@ -455,21 +647,37 @@ def analyze_stock_decision(
     sell_info = calculate_sell_score(flow_res, tech_res)
     water_info = calculate_watering_score(flow_res, tech_res, return_rate=return_rate)
 
-    # 4. 최종 원본 종합 판단 & AI 이유 생성 (기존 로직 보존)
+    # 4. 최종 원본 종합 판단 & AI 이유 생성 (기존 V1 로직 보존)
     final_info = make_final_decision(buy_info, sell_info, water_info, flow_res, tech_res, return_rate=return_rate)
 
     # 5. 매매 타이밍 보조지표 분석 (볼린저 밴드, MACD 등)
     from backend.engine.timing_engine import analyze_trading_timing
     timing_res = analyze_trading_timing(df)
 
-    # 6. 5차 고도화: MA60/120 조건부 BUY 억제 추세필터 적용
+    # 6. 5차 고도화: MA60/120 조건부 BUY 억제 추세필터 적용 (V1 기준선)
     filter_res = apply_conditional_trend_filter(df, final_info, flow_res, tech_res, timing_res)
 
-    # 원본 decision 객체에 trend_filter 및 보정 decision 반영
+    # 원본 decision 객체에 trend_filter 및 V1 보정 decision 반영
     final_info["original_decision"] = filter_res["original_decision"]
     final_info["filtered_decision"] = filter_res["final_decision"]
-    final_info["decision"] = filter_res["final_decision"]  # 최종 보정 판단 반영
+    final_info["decision"] = filter_res["final_decision"]
     final_info["trend_filter"] = filter_res["trend_filter"]
+
+    # 7. STEP 5: V2 기본 매매판단 정책 적용 (DECISION_ENGINE_VERSION=V1 시 자동 스킵)
+    final_info = apply_v2_decision_policy(
+        df=df,
+        final_info=final_info,
+        flow_res=flow_res,
+        tech_res=tech_res,
+        timing_res=timing_res,
+        ticker=ticker,
+        name=name,
+        asset_type=asset_type,
+        return_rate=return_rate,
+        has_position=has_position,
+        allow_live_tradability_fetch=allow_live_tradability_fetch,
+        tradability_info=tradability_info,
+    )
 
     return {
         "data_available": True,

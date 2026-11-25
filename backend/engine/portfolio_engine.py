@@ -138,7 +138,10 @@ def analyze_portfolio(asset_type: str = "STOCK") -> Dict[str, Any]:
                     return_rate=return_rate_tmp,
                     benchmark_df=benchmark_df,
                     market=stock_market,
-                    asset_type=stock_asset_type
+                    asset_type=stock_asset_type,
+                    ticker=ticker,
+                    name=stock.get("name", ""),
+                    has_position=True,
                 )
                 
             return {
@@ -226,6 +229,9 @@ def analyze_portfolio(asset_type: str = "STOCK") -> Dict[str, Any]:
             "final_decision": decision_info.get("decision", "HOLD"),
             "original_decision": decision_info.get("original_decision", decision_info.get("decision", "HOLD")),
             "filtered_decision": decision_info.get("filtered_decision", decision_info.get("decision", "HOLD")),
+            "v1_decision": decision_info.get("v1_decision", decision_info.get("decision", "HOLD")),
+            "engine_version": decision_info.get("engine_version", "V2"),
+            "tradability_status": decision_info.get("tradability_status"),
             "trend_filter": decision_info.get("trend_filter", {}),
             "final_decision_desc": decision_info.get("decision_desc", "보유 관망"),
             "buy_score": decision_info.get("buy_score", 50.0),

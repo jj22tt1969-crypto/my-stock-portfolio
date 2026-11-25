@@ -1919,7 +1919,9 @@ function renderStockCards(items) {
             'AVERAGE': { label: '분할매수(물타기)', class: 'AVERAGE' },
             'HOLD': { label: '보유 (관망)', class: 'HOLD' },
             'TAKE PROFIT': { label: '일부 익절', class: 'TAKE_PROFIT' },
-            'REDUCE': { label: '비중 축소', class: 'REDUCE' }
+            'TAKE_PROFIT': { label: '일부 익절', class: 'TAKE_PROFIT' },
+            'REDUCE': { label: '비중 축소', class: 'REDUCE' },
+            'EXECUTION_BLOCKED': { label: '거래정지 (매매불가)', class: 'REDUCE' }
         };
         const actionObj = decisionMap[item.final_decision] || { label: item.final_decision || '보유', class: 'HOLD' };
         const tfInfo = formatTrendFilterInfo(item.trend_filter, item.original_decision, item.final_decision);
@@ -4694,6 +4696,9 @@ function render5ActionStepBar(currentDecisionKey) {
     let activeKey = 'HOLD';
     if (currentDecisionKey) {
         const u = String(currentDecisionKey).trim();
+        if (u === 'EXECUTION_BLOCKED' || u.includes('거래정지')) {
+            return `<div class="action-5step-bar" style="display: inline-flex; align-items: center; gap: 6px; background: rgba(239, 68, 68, 0.16) !important; border: 1px solid rgba(239, 68, 68, 0.5) !important; padding: 5px 12px; border-radius: 20px;"><span class="action-step-item active REDUCE" style="font-size: 13px !important; font-weight: 800 !important; color: #f87171 !important;">⛔ 거래정지 (매매실행 불가)</span></div>`;
+        }
         if (u.includes('강력매수') || u.includes('STRONG_BUY') || u === 'BUY') {
             activeKey = 'BUY';
         } else if (u.includes('강력매도') || u.includes('STRONG_SELL') || u.includes('TAKE') || u.includes('익절')) {
@@ -5027,6 +5032,7 @@ async function loadForwardTestDashboard() {
                 else if (finalDec === 'AVERAGE') finalDecBadge = `<span style="color:#60a5fa; font-weight:700;">AVERAGE</span>`;
                 else if (finalDec === 'TAKE_PROFIT') finalDecBadge = `<span style="color:#f472b6; font-weight:700;">TAKE_PROFIT</span>`;
                 else if (finalDec === 'REDUCE') finalDecBadge = `<span style="color:#f87171; font-weight:700;">REDUCE</span>`;
+                else if (finalDec === 'EXECUTION_BLOCKED') finalDecBadge = `<span style="color:#ef4444; font-weight:700;">거래정지</span>`;
                 else finalDecBadge = `<span style="color:#94a3b8; font-weight:700;">HOLD</span>`;
 
                 const curPriceStr = (sig.current_price !== null && sig.current_price !== undefined) ? (sig.current_price.toLocaleString() + '원') : '-';
