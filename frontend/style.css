@@ -5346,6 +5346,74 @@ button, input, select, textarea, .nav-item, .market-item, .tag-btn, .prompt-chip
     transform: translateY(-1px);
 }
 
+/* =========================================================
+   🔍 STEP 7: PC 현재가 독립 모달 팝업 & 모바일 현재가 전용 화면 스타일
+   ========================================================= */
+#detailModal,
+#stockHistoryModal,
+#indicatorHelpModal,
+#addStockModal,
+#editStockModal,
+#simModal,
+#indexChartModal {
+    z-index: 1200;
+}
 
+#singleQuoteResultArea.pc-quote-modal-open {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: 100vw;
+    height: 100vh;
+    background: var(--modal-overlay-bg, rgba(0, 0, 0, 0.72));
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+    z-index: 1050;
+    display: flex !important;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    box-sizing: border-box;
+    margin-bottom: 0 !important;
+}
 
+#singleQuoteResultArea.pc-quote-modal-open .single-quote-dialog-box {
+    width: 100%;
+    max-width: 980px;
+    max-height: 88vh;
+    overflow-y: auto;
+    overflow-x: hidden;
+    background: var(--card-bg-solid, #111827);
+    border: 1px solid rgba(56, 189, 248, 0.38);
+    border-radius: 16px;
+    padding: 18px 20px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.72);
+    box-sizing: border-box;
+}
 
+[data-theme="light"] #singleQuoteResultArea.pc-quote-modal-open .single-quote-dialog-box {
+    background: #ffffff;
+    border-color: #0284c7;
+    box-shadow: 0 20px 50px rgba(15, 23, 42, 0.25);
+}
+
+#singleQuoteResultArea.pc-quote-modal-open .mobile-quote-search-bar,
+#singleQuoteResultArea.pc-quote-modal-open #mobileQuoteEmptyGuide {
+    display: none !important;
+}
+
+@media (max-width: 768px) {
+    #singleQuoteResultArea {
+        width: 100%;
+        max-width: 100%;
+        box-sizing: border-box;
+        overflow-x: hidden;
+    }
+    #singleQuoteResultArea .single-quote-dialog-box {
+        width: 100%;
+        max-width: 100%;
+        box-sizing: border-box;
+    }
+}

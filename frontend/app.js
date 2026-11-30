@@ -4,6 +4,12 @@ let detailChartInstance = null;
 let currentAssetType = 'STOCK';
 let activeAssetCategory = 'STOCK';
 
+// STEP 7: 현재가 조회 비동기 시퀀스 및 화면 상태 관리
+let quoteFetchSeq = 0;
+let quoteAbortController = null;
+let isQuoteAnalysisOpen = false;
+let quoteEntryAssetType = null;
+
 let autoRefreshTimer = null;
 let countdownTimer = null;
 let refreshSecondsLeft = 15;
@@ -300,8 +306,8 @@ function startAutoRefresh() {
         refreshSecondsLeft -= 1;
         if (refreshSecondsLeft <= 0) {
             refreshSecondsLeft = 15;
-            // QNA 탭에서는 portfolio API 자동 호출 건너뜀 (불필요한 서버 부하 방지)
-            if (currentAssetType !== 'QNA') {
+            // STOCK / ETF 포트폴리오 화면에서만 live-prices 자동 호출 (불필요한 서버 부하 및 화면 간섭 방지)
+            if (currentAssetType === 'STOCK' || currentAssetType === 'ETF') {
                 updatePortfolioLivePricesOnly();
             }
             fetchMarketOverview();
@@ -411,9 +417,21 @@ function switchAssetType(assetType) {
     const stockGrid = document.getElementById('stockGrid');
     const navActionsGroup = document.getElementById('navActionsGroup');
     const toolbarActions = document.getElementById('portfolioActionToolbar');
+    const quoteArea = document.getElementById('singleQuoteResultArea');
 
     if (ftSection) ftSection.style.display = 'none';
     if (eventLinkView) eventLinkView.style.display = 'none';
+
+    // 현재가(QUOTE) 이외의 메뉴로 전환 시 진행 중인 현재가 조회를 취소하고 현재가 창을 닫음 (기존 메뉴 화면 단독 표시 보장)
+    if (assetType !== 'QUOTE') {
+        if (typeof cancelInFlightQuoteSearch === 'function') {
+            cancelInFlightQuoteSearch();
+        }
+        if (quoteArea) {
+            quoteArea.style.display = 'none';
+            quoteArea.classList.remove('pc-quote-modal-open');
+        }
+    }
 
     if (assetType === 'PORTFOLIO') {
         const mBtn = document.getElementById('mNavPortfolio');
@@ -501,31 +519,41 @@ function switchAssetType(assetType) {
 
     if (assetType === 'QUOTE') {
         currentAssetType = 'QUOTE';
+        quoteEntryAssetType = 'QUOTE';
         const mBtn = document.getElementById('mNavQuote');
         if (mBtn) mBtn.classList.add('active');
-        if (portfolioView) portfolioView.style.display = 'block';
+
+        // 다른 모든 메뉴 영역을 완전히 숨김 (내부 상태는 삭제/초기화하지 않고 보존)
+        if (portfolioView) portfolioView.style.display = 'none';
         if (qaView) qaView.style.display = 'none';
         if (eventLinkView) eventLinkView.style.display = 'none';
-        if (summarySec) summarySec.style.display = 'none';
-        if (stockGrid) stockGrid.style.display = 'none';
         if (ftSection) ftSection.style.display = 'none';
         if (navActionsGroup) navActionsGroup.style.display = 'flex';
         if (toolbarActions) toolbarActions.style.display = 'none';
 
-        const quoteArea = document.getElementById('singleQuoteResultArea');
-        if (quoteArea) quoteArea.style.display = 'block';
+        if (quoteArea) {
+            quoteArea.classList.remove('pc-quote-modal-open');
+            quoteArea.style.display = 'block';
+        }
 
-        const mobileInput = document.getElementById('mobileQuoteInput');
-        const sidebarInput = document.getElementById('sidebarQuoteInput');
+        const mobileSearchBar = document.getElementById('mobileQuoteSearchBar');
+        const emptyGuide = document.getElementById('mobileQuoteEmptyGuide');
+        const resultHeader = document.getElementById('singleQuoteResultHeader');
         const container = document.getElementById('singleQuoteCardContainer');
 
-        if (container && (!container.children || container.children.length === 0)) {
-            const query = (mobileInput && mobileInput.value.trim()) || (sidebarInput && sidebarInput.value.trim()) || '삼성전자';
-            if (mobileInput) mobileInput.value = query;
-            if (sidebarInput) sidebarInput.value = query;
-            submitSidebarQuoteSearch();
-        } else if (mobileInput) {
-            mobileInput.focus();
+        if (mobileSearchBar) mobileSearchBar.style.display = 'block';
+
+        // 현재 열려 있는 분석 결과가 없으면 현재가 검색 대기 화면만 단독 표시 (자동 종목 조회 금지)
+        const hasRenderedCard = isQuoteAnalysisOpen && container && container.children && container.children.length > 0;
+        if (hasRenderedCard) {
+            if (emptyGuide) emptyGuide.style.display = 'none';
+            if (resultHeader) resultHeader.style.display = 'flex';
+            if (container) container.style.display = 'block';
+        } else {
+            isQuoteAnalysisOpen = false;
+            if (resultHeader) resultHeader.style.display = 'none';
+            if (container) container.style.display = 'none';
+            if (emptyGuide) emptyGuide.style.display = 'block';
         }
         return;
     }
@@ -1397,27 +1425,30 @@ const portfolioRenderCache = {};
 // 3. 포트폴리오 데이터 전체 조회 및 렌더링
 async function fetchPortfolioData(isBackground = false) {
     const grid = document.getElementById('stockGrid');
+    const reqAssetType = (currentAssetType === 'ETF') ? 'ETF' : 'STOCK';
     try {
-        const resp = await fetch(`/api/portfolio?asset_type=${currentAssetType}`);
+        const resp = await fetch(`/api/portfolio?asset_type=${reqAssetType}`);
         if (!resp.ok) throw new Error("포트폴리오 조회가 실패했습니다.");
         const contentType = resp.headers.get('content-type') || '';
         if (!contentType.includes('application/json')) throw new Error("JSON 응답 형식이 아닙니다.");
         const resData = await resp.json();
 
         if (resData.status !== "success") {
-            if (!isBackground) {
+            if (!isBackground && (currentAssetType === 'STOCK' || currentAssetType === 'ETF') && grid) {
                 grid.innerHTML = `<div class="loading-box">포트폴리오 데이터를 불러올 수 없습니다.</div>`;
             }
             return;
         }
 
         const data = resData.data;
-        renderPortfolioUI(data);
-        portfolioRenderCache[currentAssetType] = data; // UI 렌더링 정상 완료 후 캐시 보관
+        portfolioRenderCache[reqAssetType] = data; // 캐시 보관
+        if (currentAssetType === 'STOCK' || currentAssetType === 'ETF') {
+            renderPortfolioUI(data);
+        }
 
     } catch (e) {
         console.error(e);
-        if (!isBackground && grid) {
+        if (!isBackground && (currentAssetType === 'STOCK' || currentAssetType === 'ETF') && grid) {
             grid.innerHTML = `<div class="loading-box text-danger">서버 통신 중 오류가 발생했습니다: ${e.message}</div>`;
         }
     }
@@ -4333,6 +4364,7 @@ function handleSidebarQuoteKeyDown(event) {
 function handleSidebarQuoteSearch(val) {
     if (sidebarQuoteDebounceTimer) clearTimeout(sidebarQuoteDebounceTimer);
     selectedSidebarTicker = ""; // 입력 변경 시 이전 선택 초기화
+    selectedSidebarName = "";
     sidebarHighlightIndex = -1;
 
     const seq = ++sidebarQuoteSearchSeq;
@@ -4491,6 +4523,7 @@ function handleMobileQuoteKeyDown(event) {
 function handleMobileQuoteSearch(val) {
     if (mobileQuoteDebounceTimer) clearTimeout(mobileQuoteDebounceTimer);
     selectedMobileTicker = ""; // 입력 변경 시 이전 선택 초기화
+    selectedSidebarName = "";
     mobileHighlightIndex = -1;
 
     const seq = ++mobileQuoteSearchSeq;
@@ -4567,72 +4600,266 @@ function renderMobileQuoteCandidates(candidates) {
 function selectMobileQuoteSuggestion(name, ticker) {
     const mobileInput = document.getElementById('mobileQuoteInput');
     if (mobileInput) {
-        mobileInput.value = name;
+        mobileInput.value = `${name} (${ticker})`;
     }
     selectedMobileTicker = ticker;
+    selectedSidebarName = name;
     hideMobileQuoteSuggestions();
 }
+
+function cancelInFlightQuoteSearch() {
+    quoteFetchSeq += 1;
+    if (quoteAbortController) {
+        try {
+            quoteAbortController.abort();
+        } catch (err) {
+            // ignore abort error
+        }
+        quoteAbortController = null;
+    }
+    isQuoteAnalysisOpen = false;
+}
+
+function extractCleanQuoteQuery(rawQuery, selectedTicker) {
+    if (selectedTicker && String(selectedTicker).trim()) {
+        return String(selectedTicker).trim();
+    }
+    const trimmed = String(rawQuery || '').trim();
+    const parenMatch = trimmed.match(/\(([0-9A-Z]{6})\)\s*$/i);
+    if (parenMatch && parenMatch[1]) {
+        return parenMatch[1].toUpperCase();
+    }
+    return trimmed;
+}
+
+function isAnySecondaryModalOpen() {
+    const modalIds = [
+        'detailModal',
+        'stockHistoryModal',
+        'indicatorHelpModal',
+        'addStockModal',
+        'editStockModal',
+        'simModal',
+        'indexChartModal'
+    ];
+    return modalIds.some(id => {
+        const el = document.getElementById(id);
+        return el && el.style.display && el.style.display !== 'none';
+    });
+}
+
+function closeTopSecondaryModal() {
+    const modalClosePairs = [
+        ['indicatorHelpModal', typeof closeIndicatorHelpModal === 'function' ? closeIndicatorHelpModal : null],
+        ['detailModal', typeof closeDetailModal === 'function' ? closeDetailModal : null],
+        ['stockHistoryModal', typeof closeStockHistoryModal === 'function' ? closeStockHistoryModal : null],
+        ['indexChartModal', typeof closeIndexChartModal === 'function' ? closeIndexChartModal : null],
+        ['addStockModal', typeof closeAddStockModal === 'function' ? closeAddStockModal : null],
+        ['editStockModal', typeof closeEditStockModal === 'function' ? closeEditStockModal : null],
+        ['simModal', typeof closeSimModal === 'function' ? closeSimModal : null]
+    ];
+    for (const [id, closeFn] of modalClosePairs) {
+        const el = document.getElementById(id);
+        if (el && el.style.display && el.style.display !== 'none') {
+            if (closeFn) closeFn();
+            else el.style.display = 'none';
+            return true;
+        }
+    }
+    return false;
+}
+
+function handleSingleQuoteBackdropClick(event) {
+    const resultArea = document.getElementById('singleQuoteResultArea');
+    if (!resultArea || !resultArea.classList.contains('pc-quote-modal-open')) return;
+    if (event && event.target === resultArea) {
+        closeSingleQuoteResult();
+    }
+}
+window.handleSingleQuoteBackdropClick = handleSingleQuoteBackdropClick;
+
+document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+        if (isAnySecondaryModalOpen()) return;
+        const resultArea = document.getElementById('singleQuoteResultArea');
+        if (resultArea && resultArea.classList.contains('pc-quote-modal-open') && resultArea.style.display !== 'none') {
+            closeSingleQuoteResult();
+        }
+    }
+});
 
 function submitMobileQuoteSearch() {
     hideMobileQuoteSuggestions();
     const mobileInput = document.getElementById('mobileQuoteInput');
     const sidebarInput = document.getElementById('sidebarQuoteInput');
-    if (mobileInput && sidebarInput) {
-        sidebarInput.value = mobileInput.value.trim();
-        if (selectedMobileTicker) {
-            selectedSidebarTicker = selectedMobileTicker;
-            selectedMobileTicker = "";
-        }
+    const mobileVal = mobileInput ? mobileInput.value.trim() : '';
+    if (!mobileVal) {
+        alert('조회할 종목명 또는 종목코드를 입력해주세요.');
+        if (mobileInput) mobileInput.focus();
+        return;
     }
-    submitSidebarQuoteSearch();
+    if (sidebarInput) {
+        sidebarInput.value = mobileVal;
+    }
+    submitSidebarQuoteSearch({
+        source: 'MOBILE_BAR',
+        rawQuery: mobileVal,
+        explicitTicker: selectedMobileTicker
+    });
 }
 
-async function submitSidebarQuoteSearch() {
+async function submitSidebarQuoteSearch(options = {}) {
     hideSidebarQuoteSuggestions();
+    hideMobileQuoteSuggestions();
 
-    const inputEl = document.getElementById('sidebarQuoteInput');
-    let query = inputEl ? inputEl.value.trim() : '';
-    if (!query) {
+    const isFromMobileBar = Boolean(options && options.source === 'MOBILE_BAR');
+    const sidebarInput = document.getElementById('sidebarQuoteInput');
+    const mobileInput = document.getElementById('mobileQuoteInput');
+
+    const rawQuery = isFromMobileBar
+        ? (options.rawQuery !== undefined ? String(options.rawQuery).trim() : (mobileInput ? mobileInput.value.trim() : ''))
+        : (sidebarInput ? sidebarInput.value.trim() : (mobileInput ? mobileInput.value.trim() : ''));
+
+    if (!rawQuery) {
         alert('조회할 종목명 또는 종목코드를 입력해주세요.');
-        if (inputEl) inputEl.focus();
+        const focusTarget = isFromMobileBar ? mobileInput : sidebarInput;
+        if (focusTarget) focusTarget.focus();
         return;
     }
 
-    // 선택된 ticker가 있으면 우선 사용 후 리셋
-    const targetQuery = selectedSidebarTicker || query;
-    selectedSidebarTicker = null;
+    // 모바일/PC 입력창 텍스트 동기화
+    if (isFromMobileBar && sidebarInput && sidebarInput.value.trim() !== rawQuery) {
+        sidebarInput.value = rawQuery;
+    } else if (!isFromMobileBar && mobileInput && mobileInput.value.trim() !== rawQuery) {
+        mobileInput.value = rawQuery;
+    }
+
+    const activeSelectedTicker = isFromMobileBar
+        ? (options.explicitTicker || selectedMobileTicker || selectedSidebarTicker)
+        : (selectedSidebarTicker || selectedMobileTicker);
+
+    const targetQuery = extractCleanQuoteQuery(rawQuery, activeSelectedTicker);
+
+    // 기존 진행 중인 요청이 있으면 즉시 중단하고 새 시퀀스 발급 (중복 클릭 및 응답 역전 방지)
+    if (quoteAbortController) {
+        try {
+            quoteAbortController.abort();
+        } catch (err) {
+            // ignore
+        }
+    }
+    const reqSeq = ++quoteFetchSeq;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    quoteAbortController = controller;
+    isQuoteAnalysisOpen = true;
+
+    const isMobileMode = isFromMobileBar || (currentAssetType === 'QUOTE') || (window.innerWidth <= 768);
 
     const resultArea = document.getElementById('singleQuoteResultArea');
+    const dialogBox = document.getElementById('singleQuoteDialogBox');
+    const mobileSearchBar = document.getElementById('mobileQuoteSearchBar');
+    const emptyGuide = document.getElementById('mobileQuoteEmptyGuide');
+    const resultHeader = document.getElementById('singleQuoteResultHeader');
     const container = document.getElementById('singleQuoteCardContainer');
     const titleElem = document.getElementById('singleQuoteResultTitle');
 
-    if (resultArea) resultArea.style.display = 'block';
-    if (container) container.innerHTML = `<div class="loading-box">🔎 '${query}' 실시간 시세 및 수급/TODAY ACTION 데이터를 분석 중입니다...</div>`;
+    if (!isMobileMode) {
+        // 🖥️ PC 모드: 현재 메뉴 화면(STOCK/ETF/QNA/FORWARD_TEST/EVENT_LINK) 및 스크롤 위치 유지 + 독립 모달 팝업 표시
+        if (resultArea) {
+            resultArea.classList.add('pc-quote-modal-open');
+            resultArea.style.display = 'flex';
+        }
+        if (mobileSearchBar) mobileSearchBar.style.display = 'none';
+        if (emptyGuide) emptyGuide.style.display = 'none';
+        if (resultHeader) resultHeader.style.display = 'flex';
+        if (container) container.style.display = 'block';
+        if (dialogBox) dialogBox.scrollTop = 0;
+    } else {
+        // 📱 모바일 모드: 다른 모든 메뉴 영역을 숨기고 현재가(QUOTE) 화면만 단독 표시
+        if (currentAssetType !== 'QUOTE') {
+            quoteEntryAssetType = currentAssetType;
+            currentAssetType = 'QUOTE';
+        } else if (!quoteEntryAssetType) {
+            quoteEntryAssetType = 'QUOTE';
+        }
+        document.querySelectorAll('.mobile-nav-btn').forEach(el => el.classList.remove('active'));
+        const mBtn = document.getElementById('mNavQuote');
+        if (mBtn) mBtn.classList.add('active');
+
+        const portfolioView = document.getElementById('portfolioDashboardView');
+        const qaView = document.getElementById('qaDashboardView');
+        const eventLinkView = document.getElementById('eventLinkDashboardView');
+        const ftSection = document.getElementById('forwardTestSection');
+        const toolbarActions = document.getElementById('portfolioActionToolbar');
+
+        if (portfolioView) portfolioView.style.display = 'none';
+        if (qaView) qaView.style.display = 'none';
+        if (eventLinkView) eventLinkView.style.display = 'none';
+        if (ftSection) ftSection.style.display = 'none';
+        if (toolbarActions) toolbarActions.style.display = 'none';
+
+        if (resultArea) {
+            resultArea.classList.remove('pc-quote-modal-open');
+            resultArea.style.display = 'block';
+        }
+        if (mobileSearchBar) mobileSearchBar.style.display = 'block';
+        if (emptyGuide) emptyGuide.style.display = 'none';
+        if (resultHeader) resultHeader.style.display = 'flex';
+        if (container) container.style.display = 'block';
+    }
+
+    if (titleElem) {
+        titleElem.innerText = `'${rawQuery}' 현재가 & TODAY ACTION 분석 중...`;
+    }
+    if (container) {
+        container.innerHTML = `<div class="loading-box">🔎 '${rawQuery}' 실시간 시세 및 수급/TODAY ACTION 데이터를 분석 중입니다...</div>`;
+    }
 
     try {
-        const resp = await fetch(`/api/decision/analyze?ticker=${encodeURIComponent(targetQuery)}`);
+        const fetchOpts = controller ? { signal: controller.signal } : {};
+        const resp = await fetch(`/api/decision/analyze?ticker=${encodeURIComponent(targetQuery)}`, fetchOpts);
+
+        // 닫기 또는 메뉴 이동, 후속 요청 발생 시 이전 비동기 응답 무시
+        if (reqSeq !== quoteFetchSeq || !isQuoteAnalysisOpen) return;
+
         if (!resp.ok) throw new Error("종목 정보를 불러올 수 없습니다.");
         const resData = await resp.json();
 
+        if (reqSeq !== quoteFetchSeq || !isQuoteAnalysisOpen) return;
+
         if (resData.status !== "success" || !resData.data) {
-            if (container) container.innerHTML = `<div class="loading-box text-danger">⚠️ '${query}' 종목 데이터를 찾을 수 없습니다. 종목명 또는 코드를 정확히 입력해주세요.</div>`;
+            if (titleElem) titleElem.innerText = `주식현재가 & TODAY ACTION 조회 결과`;
+            if (container) {
+                container.innerHTML = `<div class="loading-box text-danger">⚠️ '${rawQuery}' 종목 데이터를 찾을 수 없습니다. 종목명 또는 코드를 정확히 입력해주세요.</div>`;
+            }
             return;
         }
 
         const data = resData.data;
-        const name = resData.name || selectedSidebarName || query;
+        const name = resData.name || selectedSidebarName || rawQuery;
         const ticker = resData.ticker || targetQuery;
 
         if (titleElem) titleElem.innerText = `${name} (${ticker}) 주식현재가 & TODAY ACTION 분석`;
         renderSingleQuoteCard(data, ticker, name, resData.fundamental_state);
 
-        if (resultArea) {
-            resultArea.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        if (isMobileMode && resultHeader) {
+            resultHeader.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        } else if (!isMobileMode && dialogBox) {
+            dialogBox.scrollTop = 0;
         }
 
     } catch (e) {
+        if (e && e.name === 'AbortError') return;
+        if (reqSeq !== quoteFetchSeq || !isQuoteAnalysisOpen) return;
         console.error("Sidebar quote fetch error:", e);
-        if (container) container.innerHTML = `<div class="loading-box text-danger">⚠️ 종목 조회 중 오류가 발생했습니다: ${e.message}</div>`;
+        if (titleElem) titleElem.innerText = `주식현재가 & TODAY ACTION 조회 오류`;
+        if (container) {
+            container.innerHTML = `<div class="loading-box text-danger">⚠️ 종목 조회 중 오류가 발생했습니다: ${e.message}</div>`;
+        }
+    } finally {
+        if (quoteAbortController === controller) {
+            quoteAbortController = null;
+        }
     }
 }
 
@@ -4905,8 +5132,59 @@ function renderSingleQuoteCard(data, ticker, name, fundamentalState) {
 }
 
 function closeSingleQuoteResult() {
+    cancelInFlightQuoteSearch();
+
     const resultArea = document.getElementById('singleQuoteResultArea');
-    if (resultArea) resultArea.style.display = 'none';
+    const mobileSearchBar = document.getElementById('mobileQuoteSearchBar');
+    const emptyGuide = document.getElementById('mobileQuoteEmptyGuide');
+    const resultHeader = document.getElementById('singleQuoteResultHeader');
+    const container = document.getElementById('singleQuoteCardContainer');
+
+    const isPcModal = Boolean(
+        resultArea &&
+        resultArea.classList.contains('pc-quote-modal-open') &&
+        currentAssetType !== 'QUOTE'
+    );
+
+    if (container) {
+        container.innerHTML = '';
+    }
+
+    if (isPcModal) {
+        // 🖥️ PC 모드: 현재가 팝업 모달만 닫고 기존 메뉴 화면/스크롤/입력 상태 100% 보존
+        resultArea.classList.remove('pc-quote-modal-open');
+        resultArea.style.display = 'none';
+        return;
+    }
+
+    // 📱 모바일 모드: 개별종목(STOCK) 등으로 이동하지 않고 현재가(QUOTE) 검색 화면으로 즉시 복귀
+    currentAssetType = 'QUOTE';
+    quoteEntryAssetType = 'QUOTE';
+
+    document.querySelectorAll('.mobile-nav-btn').forEach(el => el.classList.remove('active'));
+    const mBtn = document.getElementById('mNavQuote');
+    if (mBtn) mBtn.classList.add('active');
+
+    const portfolioView = document.getElementById('portfolioDashboardView');
+    const qaView = document.getElementById('qaDashboardView');
+    const eventLinkView = document.getElementById('eventLinkDashboardView');
+    const ftSection = document.getElementById('forwardTestSection');
+    const toolbarActions = document.getElementById('portfolioActionToolbar');
+
+    if (portfolioView) portfolioView.style.display = 'none';
+    if (qaView) qaView.style.display = 'none';
+    if (eventLinkView) eventLinkView.style.display = 'none';
+    if (ftSection) ftSection.style.display = 'none';
+    if (toolbarActions) toolbarActions.style.display = 'none';
+
+    if (resultArea) {
+        resultArea.classList.remove('pc-quote-modal-open');
+        resultArea.style.display = 'block';
+    }
+    if (mobileSearchBar) mobileSearchBar.style.display = 'block';
+    if (resultHeader) resultHeader.style.display = 'none';
+    if (container) container.style.display = 'none';
+    if (emptyGuide) emptyGuide.style.display = 'block';
 }
 
 // =========================================================
@@ -6478,6 +6756,19 @@ function handleMobilePopState(event) {
 
     if (isExitModalActive) {
         // 이미 종료 모달이 떠 있을 때 다시 뒤로가기를 누르면 트랩 유지
+        armExitTrap();
+        return;
+    }
+
+    // 2차 상세/차트/도움말 모달이 열려 있으면 해당 모달만 닫고 화면 유지
+    if (typeof closeTopSecondaryModal === 'function' && closeTopSecondaryModal()) {
+        armExitTrap();
+        return;
+    }
+
+    // 현재가 종목 분석창이 열려 있으면 분석창만 닫고 현재가 검색 화면으로 복귀
+    if (isQuoteAnalysisOpen) {
+        closeSingleQuoteResult();
         armExitTrap();
         return;
     }
