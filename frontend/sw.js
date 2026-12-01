@@ -1,5 +1,5 @@
 // QUANT AI PORTFOLIO Service Worker (PWA Realtime Network-First Version)
-const CACHE_NAME = 'quant-ai-pwa-v1.0.13_step7_final';
+const CACHE_NAME = 'quant-ai-pwa-v1.0.14_mobile_auto_update';
 
 // 1. 설치 단계: 최초 설치는 자동 활성화, 기존 버전이 활성 중인 업데이트는 사용자 승인(SKIP_WAITING) 대기
 self.addEventListener('install', (event) => {

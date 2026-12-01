@@ -19,6 +19,12 @@ let newWorkerWaiting = null;
 let pwaUpdateReloadRequested = false;
 let pwaReloading = false;
 let pwaUpdateToastDismissed = false;
+let pwaSwInitTimestamp = Date.now();
+let pwaHasUserInteracted = false;
+let pwaMobileAutoUpdateInFlight = false;
+const PWA_STARTUP_AUTO_UPDATE_WINDOW_MS = 15000;
+const PWA_AUTO_RELOAD_COOLDOWN_MS = 30000;
+const PWA_AUTO_RELOAD_TS_KEY = 'quant_pwa_auto_reload_ts';
 
 /**
  * 5차 고도화: 추세필터(trend_filter) 결과 UI 포맷터
@@ -104,6 +110,70 @@ document.addEventListener("DOMContentLoaded", () => {
     initMobileExitHandler();
 });
 
+function isMobilePwaAutoUpdateContext() {
+    const host = (window.location && window.location.hostname) || '';
+    // PC 로컬 앱 (localhost:8800 / localhost:8801)은 기존 업데이트 알림·승인 방식 100% 유지
+    if (host === 'localhost' || host === '127.0.0.1' || host === '[::1]') {
+        return false;
+    }
+    const ua = navigator.userAgent || '';
+    const isMobileUA = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(ua);
+    const isStandalone = (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches)
+        || window.navigator.standalone === true;
+    const isNarrowViewport = window.innerWidth <= 768;
+    return isMobileUA || isStandalone || isNarrowViewport;
+}
+
+function isWithinAutoReloadCooldown() {
+    try {
+        const lastTs = Number(sessionStorage.getItem(PWA_AUTO_RELOAD_TS_KEY) || '0');
+        return lastTs > 0 && (Date.now() - lastTs) < PWA_AUTO_RELOAD_COOLDOWN_MS;
+    } catch (e) {
+        return false;
+    }
+}
+
+function markAutoReloadCooldown() {
+    try {
+        sessionStorage.setItem(PWA_AUTO_RELOAD_TS_KEY, String(Date.now()));
+    } catch (e) {
+        // sessionStorage 미지원 환경에서는 메모리 플래그(pwaReloading)로 1회 제한 유지
+    }
+}
+
+function canAutoApplyMobileUpdateAtStartup() {
+    if (!isMobilePwaAutoUpdateContext()) return false;
+    if (pwaReloading || pwaMobileAutoUpdateInFlight) return false;
+    // 앱 사용 도중(사용자 조작 발생 또는 초기 기동 구간 15초 경과)에는 강제 새로고침 금지 -> 다음 실행 시 적용
+    if (pwaHasUserInteracted) return false;
+    if ((Date.now() - pwaSwInitTimestamp) > PWA_STARTUP_AUTO_UPDATE_WINDOW_MS) return false;
+    // 동일 버전 반복 새로고침 및 무한 재실행 방지 쿨다운(30초)
+    if (isWithinAutoReloadCooldown()) return false;
+    return true;
+}
+
+function attemptMobileStartupAutoUpdate(worker) {
+    if (!worker || worker.state !== 'installed') return;
+    hidePwaUpdateToast();
+
+    if (!canAutoApplyMobileUpdateAtStartup()) {
+        console.log('[PWA] Mobile update deferred until next launch (active usage or cooldown).');
+        return;
+    }
+
+    pwaMobileAutoUpdateInFlight = true;
+    pwaUpdateReloadRequested = true;
+    try {
+        worker.postMessage({ type: 'SKIP_WAITING' });
+        console.log('[PWA] Mobile startup auto-update triggered (SKIP_WAITING).');
+    } catch (e) {
+        // 업데이트 전송 실패 시 강제 새로고침 없이 기존 버전으로 정상 사용 유지
+        pwaMobileAutoUpdateInFlight = false;
+        pwaUpdateReloadRequested = false;
+        console.warn('[PWA] Mobile auto-update postMessage failed; continuing with current version:', e);
+    }
+}
+
 function trackPwaWorkerLifecycle(worker) {
     if (!worker || worker._pwaTracked) return;
     worker._pwaTracked = true;
@@ -111,14 +181,23 @@ function trackPwaWorkerLifecycle(worker) {
     const handleState = () => {
         if (worker.state === 'installed') {
             if (navigator.serviceWorker.controller) {
-                // 기존 활성 컨트롤러가 있을 때만 '업데이트 대기'로 판정 (최초 설치는 알림 제외)
+                // 기존 활성 컨트롤러가 있을 때만 '업데이트 대기'로 판정 (최초 설치는 제외)
                 newWorkerWaiting = worker;
-                showPwaUpdateToast();
+                if (isMobilePwaAutoUpdateContext()) {
+                    // 모바일 PWA: 팝업 없이 시작 시 자동 적용 (사용 중이면 다음 실행으로 보류)
+                    attemptMobileStartupAutoUpdate(worker);
+                } else {
+                    // PC 로컬 앱: 기존 업데이트 팝업 및 수동 승인 방식 100% 유지
+                    showPwaUpdateToast();
+                }
             } else {
                 console.log('[PWA] ServiceWorker initial install complete.');
             }
         } else if (worker.state === 'activated') {
             if (pwaUpdateReloadRequested) {
+                if (pwaMobileAutoUpdateInFlight) {
+                    markAutoReloadCooldown();
+                }
                 performSinglePwaReload();
             } else if (newWorkerWaiting === worker || !newWorkerWaiting) {
                 // 이미 활성화된 워커에 대한 잘못된 대기 상태 및 알림 즉시 정리
@@ -126,10 +205,14 @@ function trackPwaWorkerLifecycle(worker) {
                 hidePwaUpdateToast();
             }
         } else if (worker.state === 'redundant') {
+            // 업데이트 설치/활성화 실패 시 기존 버전으로 정상 사용 가능하도록 상태 원복
             if (newWorkerWaiting === worker) {
                 newWorkerWaiting = null;
-                hidePwaUpdateToast();
             }
+            pwaMobileAutoUpdateInFlight = false;
+            pwaUpdateReloadRequested = false;
+            hidePwaUpdateToast();
+            console.warn('[PWA] ServiceWorker became redundant; continuing safely with existing version.');
         }
     };
 
@@ -140,7 +223,20 @@ function trackPwaWorkerLifecycle(worker) {
 function registerServiceWorker() {
     if (!('serviceWorker' in navigator)) return;
 
+    // 앱 사용 도중 강제 새로고침 방지를 위한 최초 사용자 조작 감지
+    const markUserInteracted = () => {
+        pwaHasUserInteracted = true;
+    };
+    ['pointerdown', 'touchstart', 'keydown', 'input'].forEach((evt) => {
+        window.addEventListener(evt, markUserInteracted, { passive: true, once: true });
+    });
+
     const initSw = () => {
+        pwaSwInitTimestamp = Date.now();
+        if (isMobilePwaAutoUpdateContext()) {
+            hidePwaUpdateToast();
+        }
+
         navigator.serviceWorker.register('/sw.js').then((registration) => {
             console.log('[PWA] ServiceWorker registered with scope:', registration.scope);
 
@@ -157,12 +253,18 @@ function registerServiceWorker() {
                 }
             });
         }).catch((err) => {
+            // 등록 실패 시 기존 버전으로 정상 사용 유지
+            pwaMobileAutoUpdateInFlight = false;
+            pwaUpdateReloadRequested = false;
             console.warn('[PWA] ServiceWorker registration failed:', err);
         });
 
-        // 3. 컨트롤러 전환 시 사용자 승인(reloadPwaApp)에 의한 경우에만 1회 새로고침 (무한 리로드 방지)
+        // 3. 컨트롤러 전환 시 업데이트 승인(모바일 자동 또는 PC 수동)에 의한 경우에만 1회 새로고침
         navigator.serviceWorker.addEventListener('controllerchange', () => {
             if (pwaUpdateReloadRequested) {
+                if (pwaMobileAutoUpdateInFlight) {
+                    markAutoReloadCooldown();
+                }
                 performSinglePwaReload();
             } else {
                 newWorkerWaiting = null;
@@ -180,6 +282,11 @@ function registerServiceWorker() {
 }
 
 function showPwaUpdateToast() {
+    // 모바일 PWA 환경에서는 업데이트 팝업을 표시하지 않음
+    if (isMobilePwaAutoUpdateContext()) {
+        hidePwaUpdateToast();
+        return;
+    }
     if (pwaUpdateToastDismissed || pwaReloading) return;
     const toast = document.getElementById('pwaUpdateToast');
     const reloadBtn = document.getElementById('btnPwaReload');
