@@ -18,6 +18,7 @@ let previousStockPrices = {};
 let newWorkerWaiting = null;
 let pwaUpdateReloadRequested = false;
 let pwaReloading = false;
+let pwaUpdateToastDismissed = false;
 
 /**
  * 5차 고도화: 추세필터(trend_filter) 결과 UI 포맷터
@@ -103,41 +104,57 @@ document.addEventListener("DOMContentLoaded", () => {
     initMobileExitHandler();
 });
 
+function trackPwaWorkerLifecycle(worker) {
+    if (!worker || worker._pwaTracked) return;
+    worker._pwaTracked = true;
+
+    const handleState = () => {
+        if (worker.state === 'installed') {
+            if (navigator.serviceWorker.controller) {
+                // 기존 활성 컨트롤러가 있을 때만 '업데이트 대기'로 판정 (최초 설치는 알림 제외)
+                newWorkerWaiting = worker;
+                showPwaUpdateToast();
+            } else {
+                console.log('[PWA] ServiceWorker initial install complete.');
+            }
+        } else if (worker.state === 'activated') {
+            if (pwaUpdateReloadRequested) {
+                performSinglePwaReload();
+            } else if (newWorkerWaiting === worker || !newWorkerWaiting) {
+                // 이미 활성화된 워커에 대한 잘못된 대기 상태 및 알림 즉시 정리
+                newWorkerWaiting = null;
+                hidePwaUpdateToast();
+            }
+        } else if (worker.state === 'redundant') {
+            if (newWorkerWaiting === worker) {
+                newWorkerWaiting = null;
+                hidePwaUpdateToast();
+            }
+        }
+    };
+
+    worker.addEventListener('statechange', handleState);
+    handleState();
+}
+
 function registerServiceWorker() {
     if (!('serviceWorker' in navigator)) return;
 
-    window.addEventListener('load', () => {
+    const initSw = () => {
         navigator.serviceWorker.register('/sw.js').then((registration) => {
             console.log('[PWA] ServiceWorker registered with scope:', registration.scope);
 
-            // 1. 기존 컨트롤러가 있는 상태에서 이미 waiting 중인 신규 워커가 있는 경우에만 업데이트 알림 표시
-            if (registration.waiting && navigator.serviceWorker.controller) {
-                newWorkerWaiting = registration.waiting;
-                showPwaUpdateToast();
+            // 1. 이미 대기(waiting) 중인 신규 워커가 있고 기존 컨트롤러가 있는 경우 상태 추적 연결
+            if (registration.waiting) {
+                trackPwaWorkerLifecycle(registration.waiting);
             }
 
-            // 2. 신규 버전 감지 (최초 설치 vs 기존 버전 업데이트 명확 구분)
+            // 2. 신규 버전 다운로드 감지 (installing -> installed/waiting -> activated 전 구간 추적)
             registration.addEventListener('updatefound', () => {
                 const installingWorker = registration.installing;
-                if (!installingWorker) return;
-
-                installingWorker.addEventListener('statechange', () => {
-                    if (installingWorker.state === 'installed') {
-                        if (navigator.serviceWorker.controller) {
-                            // 기존 활성 워커가 있을 때만 사용자 승인 대기 알림 표시
-                            newWorkerWaiting = installingWorker;
-                            showPwaUpdateToast();
-                        } else {
-                            // 최초 설치는 알림 없이 자동 완료
-                            console.log('[PWA] ServiceWorker initial install complete.');
-                        }
-                    } else if (installingWorker.state === 'activated' || installingWorker.state === 'redundant') {
-                        if (newWorkerWaiting === installingWorker) {
-                            newWorkerWaiting = null;
-                            hidePwaUpdateToast();
-                        }
-                    }
-                });
+                if (installingWorker) {
+                    trackPwaWorkerLifecycle(installingWorker);
+                }
             });
         }).catch((err) => {
             console.warn('[PWA] ServiceWorker registration failed:', err);
@@ -153,11 +170,23 @@ function registerServiceWorker() {
                 console.log('[PWA] ServiceWorker controller updated without forced reload.');
             }
         });
-    });
+    };
+
+    if (document.readyState === 'complete') {
+        initSw();
+    } else {
+        window.addEventListener('load', initSw, { once: true });
+    }
 }
 
 function showPwaUpdateToast() {
+    if (pwaUpdateToastDismissed || pwaReloading) return;
     const toast = document.getElementById('pwaUpdateToast');
+    const reloadBtn = document.getElementById('btnPwaReload');
+    if (reloadBtn) {
+        reloadBtn.disabled = false;
+        reloadBtn.textContent = '새로고침 적용';
+    }
     if (toast) {
         toast.style.display = 'flex';
     }
@@ -170,6 +199,12 @@ function hidePwaUpdateToast() {
     }
 }
 
+function dismissPwaUpdateToast() {
+    pwaUpdateToastDismissed = true;
+    hidePwaUpdateToast();
+}
+window.dismissPwaUpdateToast = dismissPwaUpdateToast;
+
 function performSinglePwaReload() {
     if (pwaReloading) return;
     pwaReloading = true;
@@ -178,13 +213,33 @@ function performSinglePwaReload() {
     window.location.reload();
 }
 
-function reloadPwaApp() {
+async function reloadPwaApp() {
     if (pwaReloading) return;
     pwaUpdateReloadRequested = true;
+    pwaUpdateToastDismissed = false;
 
-    // 실제 waiting('installed') 상태의 신규 워커가 있을 때만 SKIP_WAITING 전달
-    if (newWorkerWaiting && newWorkerWaiting.state === 'installed') {
-        const targetWorker = newWorkerWaiting;
+    const reloadBtn = document.getElementById('btnPwaReload');
+    if (reloadBtn) {
+        reloadBtn.disabled = true;
+        reloadBtn.textContent = '적용 중...';
+    }
+
+    let targetWorker = (newWorkerWaiting && newWorkerWaiting.state === 'installed') ? newWorkerWaiting : null;
+
+    // 참조가 유실되었거나 최신 대기 워커가 생겼을 경우 registration.waiting 재조회
+    if (!targetWorker && 'serviceWorker' in navigator) {
+        try {
+            const reg = await navigator.serviceWorker.getRegistration();
+            if (reg && reg.waiting && reg.waiting.state === 'installed') {
+                targetWorker = reg.waiting;
+                newWorkerWaiting = targetWorker;
+            }
+        } catch (e) {
+            console.warn('[PWA] getRegistration failed during reload:', e);
+        }
+    }
+
+    if (targetWorker && targetWorker.state === 'installed') {
         try {
             targetWorker.postMessage({ type: 'SKIP_WAITING' });
         } catch (e) {
@@ -192,17 +247,18 @@ function reloadPwaApp() {
             performSinglePwaReload();
             return;
         }
-        // 구버전 SW 호환 안전장치: 1.5초 내 controllerchange 미수신 시 1회 새로고침으로 무반응 방지
+        // 안전장치: 1.2초 내 controllerchange 미수신 시 1회 새로고침으로 무반응 방지
         setTimeout(() => {
             if (!pwaReloading) {
                 performSinglePwaReload();
             }
-        }, 1500);
+        }, 1200);
     } else {
-        // 대기 워커가 없거나 이미 활성화된 경우 즉시 정리 후 1회 새로고침
+        // 대기 워커가 없거나 이미 activated/redundant 상태이면 즉시 정리 후 1회 새로고침
         performSinglePwaReload();
     }
 }
+window.reloadPwaApp = reloadPwaApp;
 
 function initMobileKeyboardHandler() {
     const qaInput = document.getElementById('qaQuestionText');
@@ -6760,6 +6816,10 @@ async function refreshMobileApp() {
             const reg = await navigator.serviceWorker.getRegistration();
             if (reg) {
                 await reg.update();
+                if (reg.waiting && reg.waiting.state === 'installed') {
+                    reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+                    await new Promise(resolve => setTimeout(resolve, 250));
+                }
             }
         }
     } catch (e) {

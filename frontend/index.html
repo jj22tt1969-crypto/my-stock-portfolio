@@ -14,7 +14,7 @@
     
     <!-- Chart.js CDN (defer 비차단 로딩) & App Stylesheet -->
     <script src="https://cdn.jsdelivr.net/npm/chart.js" defer></script>
-    <link rel="stylesheet" href="/style.css?v=20261201_p1">
+    <link rel="stylesheet" href="/style.css?v=20261201_final">
 </head>
 <body>
     <div class="app-container">
@@ -1272,10 +1272,13 @@
             <span class="pwa-toast-icon">🚀</span>
             <span class="pwa-toast-msg">새 버전이 업데이트되었습니다!</span>
         </div>
-        <button class="btn-pwa-reload" onclick="reloadPwaApp()">새로고침 적용</button>
+        <div class="pwa-toast-actions">
+            <button type="button" id="btnPwaReload" class="btn-pwa-reload" onclick="reloadPwaApp()">새로고침 적용</button>
+            <button type="button" id="btnPwaDismiss" class="btn-pwa-dismiss" onclick="dismissPwaUpdateToast()" title="나중에 적용 (알림 닫기)" aria-label="업데이트 알림 닫기">✕</button>
+        </div>
     </div>
 
-    <script src="/app.js?v=20261201_p1"></script>
+    <script src="/app.js?v=20261201_final"></script>
     <script>
         // Sync market index values to mirror ticker items for seamless loop (0 duplicate IDs)
         document.addEventListener('DOMContentLoaded', function() {
