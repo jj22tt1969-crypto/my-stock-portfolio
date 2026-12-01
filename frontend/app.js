@@ -16,6 +16,8 @@ let refreshSecondsLeft = 15;
 let previousStockPrices = {};
 
 let newWorkerWaiting = null;
+let pwaUpdateReloadRequested = false;
+let pwaReloading = false;
 
 /**
  * 5차 고도화: 추세필터(trend_filter) 결과 UI 포맷터
@@ -102,40 +104,56 @@ document.addEventListener("DOMContentLoaded", () => {
 });
 
 function registerServiceWorker() {
-    if ('serviceWorker' in navigator) {
-        window.addEventListener('load', () => {
-            navigator.serviceWorker.register('/sw.js').then((registration) => {
-                console.log('[PWA] ServiceWorker registered with scope:', registration.scope);
+    if (!('serviceWorker' in navigator)) return;
 
-                if (registration.waiting) {
-                    newWorkerWaiting = registration.waiting;
-                    showPwaUpdateToast();
-                }
+    window.addEventListener('load', () => {
+        navigator.serviceWorker.register('/sw.js').then((registration) => {
+            console.log('[PWA] ServiceWorker registered with scope:', registration.scope);
 
-                registration.addEventListener('updatefound', () => {
-                    const installingWorker = registration.installing;
-                    if (installingWorker) {
-                        installingWorker.addEventListener('statechange', () => {
-                            if (installingWorker.state === 'installed' && navigator.serviceWorker.controller) {
-                                newWorkerWaiting = installingWorker;
-                                showPwaUpdateToast();
-                            }
-                        });
+            // 1. 기존 컨트롤러가 있는 상태에서 이미 waiting 중인 신규 워커가 있는 경우에만 업데이트 알림 표시
+            if (registration.waiting && navigator.serviceWorker.controller) {
+                newWorkerWaiting = registration.waiting;
+                showPwaUpdateToast();
+            }
+
+            // 2. 신규 버전 감지 (최초 설치 vs 기존 버전 업데이트 명확 구분)
+            registration.addEventListener('updatefound', () => {
+                const installingWorker = registration.installing;
+                if (!installingWorker) return;
+
+                installingWorker.addEventListener('statechange', () => {
+                    if (installingWorker.state === 'installed') {
+                        if (navigator.serviceWorker.controller) {
+                            // 기존 활성 워커가 있을 때만 사용자 승인 대기 알림 표시
+                            newWorkerWaiting = installingWorker;
+                            showPwaUpdateToast();
+                        } else {
+                            // 최초 설치는 알림 없이 자동 완료
+                            console.log('[PWA] ServiceWorker initial install complete.');
+                        }
+                    } else if (installingWorker.state === 'activated' || installingWorker.state === 'redundant') {
+                        if (newWorkerWaiting === installingWorker) {
+                            newWorkerWaiting = null;
+                            hidePwaUpdateToast();
+                        }
                     }
                 });
-            }).catch((err) => {
-                console.warn('[PWA] ServiceWorker registration failed:', err);
             });
-
-            let refreshing = false;
-            navigator.serviceWorker.addEventListener('controllerchange', () => {
-                if (!refreshing) {
-                    refreshing = true;
-                    console.log('[PWA] ServiceWorker controller updated without forced reload.');
-                }
-            });
+        }).catch((err) => {
+            console.warn('[PWA] ServiceWorker registration failed:', err);
         });
-    }
+
+        // 3. 컨트롤러 전환 시 사용자 승인(reloadPwaApp)에 의한 경우에만 1회 새로고침 (무한 리로드 방지)
+        navigator.serviceWorker.addEventListener('controllerchange', () => {
+            if (pwaUpdateReloadRequested) {
+                performSinglePwaReload();
+            } else {
+                newWorkerWaiting = null;
+                hidePwaUpdateToast();
+                console.log('[PWA] ServiceWorker controller updated without forced reload.');
+            }
+        });
+    });
 }
 
 function showPwaUpdateToast() {
@@ -145,11 +163,44 @@ function showPwaUpdateToast() {
     }
 }
 
+function hidePwaUpdateToast() {
+    const toast = document.getElementById('pwaUpdateToast');
+    if (toast) {
+        toast.style.display = 'none';
+    }
+}
+
+function performSinglePwaReload() {
+    if (pwaReloading) return;
+    pwaReloading = true;
+    newWorkerWaiting = null;
+    hidePwaUpdateToast();
+    window.location.reload();
+}
+
 function reloadPwaApp() {
-    if (newWorkerWaiting) {
-        newWorkerWaiting.postMessage({ type: 'SKIP_WAITING' });
+    if (pwaReloading) return;
+    pwaUpdateReloadRequested = true;
+
+    // 실제 waiting('installed') 상태의 신규 워커가 있을 때만 SKIP_WAITING 전달
+    if (newWorkerWaiting && newWorkerWaiting.state === 'installed') {
+        const targetWorker = newWorkerWaiting;
+        try {
+            targetWorker.postMessage({ type: 'SKIP_WAITING' });
+        } catch (e) {
+            console.warn('[PWA] SKIP_WAITING postMessage failed, reloading directly:', e);
+            performSinglePwaReload();
+            return;
+        }
+        // 구버전 SW 호환 안전장치: 1.5초 내 controllerchange 미수신 시 1회 새로고침으로 무반응 방지
+        setTimeout(() => {
+            if (!pwaReloading) {
+                performSinglePwaReload();
+            }
+        }, 1500);
     } else {
-        window.location.reload();
+        // 대기 워커가 없거나 이미 활성화된 경우 즉시 정리 후 1회 새로고침
+        performSinglePwaReload();
     }
 }
 
@@ -3129,6 +3180,10 @@ function selectFlowPeriod(periodKey) {
 }
 
 function renderDetailChart(flow, tech) {
+    if (typeof Chart === 'undefined') {
+        console.warn('[Chart] Chart.js가 아직 로드되지 않아 상세 차트 렌더링을 건너뜁니다.');
+        return;
+    }
     const canvas = document.getElementById('stockDetailChart');
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -3620,6 +3675,10 @@ function getMobileChartXAxisConfig(maxTicksDesktop = 12) {
 }
 
 function renderIndexHistoryChart(dates, closes, name) {
+    if (typeof Chart === 'undefined') {
+        console.warn('[Chart] Chart.js가 아직 로드되지 않아 지수 차트 렌더링을 건너뜁니다.');
+        return;
+    }
     const ctx = document.getElementById('indexHistoryChart').getContext('2d');
     if (indexHistoryChartInstance) {
         indexHistoryChartInstance.destroy();
@@ -3721,6 +3780,10 @@ function changeStockTimeframe(tf) {
 }
 
 function renderStockMultiCharts(data) {
+    if (typeof Chart === 'undefined') {
+        console.warn('[Chart] Chart.js가 아직 로드되지 않아 다중 차트 렌더링을 건너뜁니다.');
+        return;
+    }
     const dates = data.dates || [];
 
     // 1. 주가 & 이동평균 추세선 차트 (MA5, MA20, MA60)
@@ -4220,7 +4283,7 @@ async function openIndexChartModal(symbol, name) {
         `;
 
         const canvas = document.getElementById('indexHistoryChart');
-        if (!canvas) return;
+        if (!canvas || typeof Chart === 'undefined') return;
         const ctx = canvas.getContext('2d');
         if (indexChartInstance) {
             indexChartInstance.destroy();

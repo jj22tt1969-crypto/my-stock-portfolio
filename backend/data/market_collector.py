@@ -6,12 +6,22 @@ import re
 import logging
 import urllib3
 import urllib.parse
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 HEADERS = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
+
+# P1-4: 시장지수 수집용 Keep-Alive HTTP 커넥션 풀 공유
+_MARKET_HTTP_SESSION = requests.Session()
+_MARKET_HTTP_ADAPTER = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10)
+_MARKET_HTTP_SESSION.mount("https://", _MARKET_HTTP_ADAPTER)
+_MARKET_HTTP_SESSION.mount("http://", _MARKET_HTTP_ADAPTER)
+_MARKET_HTTP_SESSION.headers.update(HEADERS)
 
 def extract_float(text: str) -> float:
     if not text:
@@ -27,20 +37,22 @@ def extract_float(text: str) -> float:
 
 _OVERVIEW_CACHE = None
 _OVERVIEW_CACHE_TS = 0
+_OVERVIEW_CACHE_LOCK = threading.Lock()
 
 def fetch_market_indices() -> dict:
     """
-    국내 지수(KOSPI, KOSDAQ 실시간 체결가 & 등락률), 환율(USD/KRW), 주요 해외 지수 수집 (30초 캐싱 적용)
+    국내 지수(KOSPI, KOSDAQ 실시간 체결가 & 등락률), 환율(USD/KRW), 주요 해외 지수 수집
+    (30초 캐싱 + 6개 외부 호출 제한 병렬 수집 적용, 기존 출처·타임아웃·응답 구조 100% 유지)
     """
     global _OVERVIEW_CACHE, _OVERVIEW_CACHE_TS
     now_ts = time.time()
 
-    if _OVERVIEW_CACHE and (now_ts - _OVERVIEW_CACHE_TS < 30):
-        return _OVERVIEW_CACHE
+    with _OVERVIEW_CACHE_LOCK:
+        if _OVERVIEW_CACHE and (now_ts - _OVERVIEW_CACHE_TS < 30):
+            return _OVERVIEW_CACHE
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    
     indices = {
         "kospi": {"name": "코스피", "value": None, "change": None, "rate": None, "status": "데이터 없음"},
         "kosdaq": {"name": "코스닥", "value": None, "change": None, "rate": None, "status": "데이터 없음"},
@@ -50,11 +62,10 @@ def fetch_market_indices() -> dict:
         "dow": {"name": "다우존스", "value": None, "status": "데이터 없음"}
     }
 
-    # 1. 네이버 실시간 지수 API (KOSPI & KOSDAQ)
-    for code, key in [("KOSPI", "kospi"), ("KOSDAQ", "kosdaq")]:
+    def _fetch_domestic_realtime(code: str, label: str):
         poll_url = f"https://polling.finance.naver.com/api/realtime/domestic/index/{code}"
         try:
-            resp = requests.get(poll_url, headers=HEADERS, timeout=5, verify=False)
+            resp = _MARKET_HTTP_SESSION.get(poll_url, headers=HEADERS, timeout=5, verify=False)
             if resp.status_code == 200:
                 data = resp.json()
                 datas = data.get("datas", [])
@@ -63,13 +74,12 @@ def fetch_market_indices() -> dict:
                     val_str = item.get("closePriceRaw")
                     change_str = item.get("compareToPreviousClosePriceRaw")
                     rate_str = item.get("fluctuationsRatioRaw")
-
                     if val_str:
                         val = float(val_str)
                         change_val = float(change_str) if change_str else 0.0
                         rate_val = float(rate_str) if rate_str else 0.0
-                        indices[key] = {
-                            "name": "코스피" if code == "KOSPI" else "코스닥",
+                        return {
+                            "name": label,
                             "value": val,
                             "change": change_val,
                             "rate": rate_val,
@@ -77,15 +87,74 @@ def fetch_market_indices() -> dict:
                         }
         except Exception as e:
             logger.warning(f"Realtime index API error for {code}: {e}")
+        return None
 
-    # Fallback 또는 백업: HTML 스크래핑
+    def _fetch_usd_krw():
+        url_usd_api = "https://api.stock.naver.com/marketindex/exchange/FX_USDKRW"
+        try:
+            resp = _MARKET_HTTP_SESSION.get(url_usd_api, headers=HEADERS, timeout=5, verify=False)
+            if resp.status_code == 200:
+                data = resp.json()
+                info = data.get("exchangeInfo", {}) if "exchangeInfo" in data else data
+                close_price_raw = info.get("closePrice") or info.get("calcPrice") or data.get("closePrice")
+                if close_price_raw:
+                    v = extract_float(str(close_price_raw))
+                    if v > 0:
+                        return {"name": "원/달러 환율", "value": v, "unit": "원", "status": "정상"}
+        except Exception as e:
+            logger.warning(f"Market USD index fetch warning: {e}")
+            return {"name": "원/달러 환율", "value": None, "status": "데이터 수집 실패"}
+        return None
+
+    def _fetch_world_index(symbol: str, name: str):
+        try:
+            chart_url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
+            r = _MARKET_HTTP_SESSION.get(chart_url, headers=HEADERS, timeout=3.5, verify=False)
+            if r.status_code == 200:
+                res_json = r.json()
+                meta = res_json.get("chart", {}).get("result", [{}])[0].get("meta", {})
+                price = meta.get("regularMarketPrice")
+                prev = meta.get("chartPreviousClose") or meta.get("previousClose")
+                if price:
+                    change = round(price - prev, 2) if prev else 0.0
+                    rate = round((change / prev) * 100, 2) if prev else 0.0
+                    return {
+                        "name": name,
+                        "value": round(price, 2),
+                        "change": change,
+                        "rate": rate,
+                        "status": "정상"
+                    }
+        except Exception as e:
+            logger.warning(f"World index fetch warning for {symbol}: {e}")
+        return None
+
+    # 1~3. 6개 시장지표 제한 병렬 수집 (max_workers=6, 기존 타임아웃·출처 동일 유지)
+    with ThreadPoolExecutor(max_workers=6) as executor:
+        futures = {
+            "kospi": executor.submit(_fetch_domestic_realtime, "KOSPI", "코스피"),
+            "kosdaq": executor.submit(_fetch_domestic_realtime, "KOSDAQ", "코스닥"),
+            "exchange_rate": executor.submit(_fetch_usd_krw),
+            "nasdaq": executor.submit(_fetch_world_index, "^IXIC", "나스닥"),
+            "sp500": executor.submit(_fetch_world_index, "^GSPC", "S&P 500"),
+            "dow": executor.submit(_fetch_world_index, "^DJI", "다우존스"),
+        }
+        for key, fut in futures.items():
+            try:
+                result = fut.result()
+                if result is not None:
+                    indices[key] = result
+            except Exception as e:
+                logger.warning(f"Market index worker error for {key}: {e}")
+
+    # 국내 지수 Fallback: 실시간 API 실패 시 기존 HTML 스크래핑 백업 유지
     if indices["kospi"]["status"] != "정상" or indices["kosdaq"]["status"] != "정상":
         url_krx = "https://finance.naver.com/sise/"
         try:
-            resp = requests.get(url_krx, headers=HEADERS, timeout=5, verify=False)
+            resp = _MARKET_HTTP_SESSION.get(url_krx, headers=HEADERS, timeout=5, verify=False)
             if resp.status_code == 200:
                 soup = BeautifulSoup(resp.text, 'html.parser')
-                
+
                 if indices["kospi"]["status"] != "정상":
                     kospi_val = soup.select_one("#KOSPI_now")
                     kospi_change = soup.select_one("#KOSPI_change")
@@ -109,52 +178,11 @@ def fetch_market_indices() -> dict:
                         indices["kosdaq"] = {"name": "코스닥", "value": v, "change": c_val, "rate": round((c_val / (v - c_val) * 100), 2) if (v - c_val) > 0 else 0.0, "status": "정상"}
         except Exception as e:
             logger.warning(f"KRX indices fetch warning: {e}")
-        indices["kospi"]["status"] = "데이터 수집 실패"
-        indices["kosdaq"]["status"] = "데이터 수집 실패"
 
-    # 2. 환율 (Naver Marketindex API)
-    url_usd_api = "https://api.stock.naver.com/marketindex/exchange/FX_USDKRW"
-    try:
-        resp = requests.get(url_usd_api, headers=HEADERS, timeout=5, verify=False)
-        if resp.status_code == 200:
-            data = resp.json()
-            info = data.get("exchangeInfo", {}) if "exchangeInfo" in data else data
-            close_price_raw = info.get("closePrice") or info.get("calcPrice") or data.get("closePrice")
-            if close_price_raw:
-                v = extract_float(str(close_price_raw))
-                if v > 0:
-                    indices["exchange_rate"] = {"name": "원/달러 환율", "value": v, "unit": "원", "status": "정상"}
-    except Exception as e:
-        logger.warning(f"Market USD index fetch warning: {e}")
-        indices["exchange_rate"]["status"] = "데이터 수집 실패"
-
-    # 3. 해외지수 (S&P500, NASDAQ, DOW) - Yahoo Finance API 활용
-    world_symbols = [
-        ("^IXIC", "nasdaq", "나스닥"),
-        ("^GSPC", "sp500", "S&P 500"),
-        ("^DJI", "dow", "다우존스")
-    ]
-    for symbol, key, name in world_symbols:
-        try:
-            chart_url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
-            r = requests.get(chart_url, headers=HEADERS, timeout=3.5, verify=False)
-            if r.status_code == 200:
-                res_data = r.json()
-                meta = res_data.get("chart", {}).get("result", [{}])[0].get("meta", {})
-                price = meta.get("regularMarketPrice")
-                prev = meta.get("chartPreviousClose") or meta.get("previousClose")
-                if price:
-                    change = round(price - prev, 2) if prev else 0.0
-                    rate = round((change / prev) * 100, 2) if prev else 0.0
-                    indices[key] = {
-                        "name": name,
-                        "value": round(price, 2),
-                        "change": change,
-                        "rate": rate,
-                        "status": "정상"
-                    }
-        except Exception as e:
-            logger.warning(f"World index fetch warning for {symbol}: {e}")
+        if indices["kospi"]["status"] != "정상":
+            indices["kospi"]["status"] = "데이터 수집 실패"
+        if indices["kosdaq"]["status"] != "정상":
+            indices["kosdaq"]["status"] = "데이터 수집 실패"
 
     res_data = {
         "updated_at": now_str,
@@ -162,8 +190,9 @@ def fetch_market_indices() -> dict:
         "is_realtime": True,
         "indices": indices
     }
-    _OVERVIEW_CACHE = res_data
-    _OVERVIEW_CACHE_TS = now_ts
+    with _OVERVIEW_CACHE_LOCK:
+        _OVERVIEW_CACHE = res_data
+        _OVERVIEW_CACHE_TS = time.time()
     return res_data
 
 

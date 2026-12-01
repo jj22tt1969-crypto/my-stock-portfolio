@@ -1,7 +1,7 @@
 import math
 from typing import Dict, Any, List
 from backend.db import database as db
-from backend.data.collector import get_stock_flow_data
+from backend.data.collector import get_stock_flow_data, fetch_naver_realtime_price
 from backend.engine.flow_engine import analyze_stock_flow
 from backend.engine.technical_engine import calculate_technical_indicators
 from backend.engine.decision_engine import analyze_stock_decision
@@ -342,16 +342,24 @@ def get_portfolio_live_prices(asset_type: str = "STOCK") -> Dict[str, Any]:
         ticker = stock["ticker"]
         avg_price = float(stock["avg_price"])
         quantity = int(stock["quantity"])
-        
-        flow_data = get_stock_flow_data(ticker, min_days=5)
+
         current_price = avg_price
         diff = 0.0
-        
-        if flow_data.get("data_available", False):
-            df = flow_data["df"]
-            latest_row = df.iloc[-1]
-            current_price = float(latest_row['close_price'])
-            diff = float(latest_row['diff'])
+
+        # P1-5: 15초 실시간 갱신 시 160일 수급/차트 중복 수집 대신 경량 실시간 시세 API 우선 조회
+        # (get_stock_flow_data 내부 실시간 Override와 동일한 fetch_naver_realtime_price 사용)
+        realtime_info = fetch_naver_realtime_price(ticker)
+        if realtime_info and realtime_info.get("current_price", 0) > 0:
+            current_price = float(realtime_info["current_price"])
+            diff = float(realtime_info.get("diff", 0.0))
+        else:
+            # 실시간 API 미응답/거래정지/폴백 시에만 안전하게 수급 캐시 기반 조회로 폴백
+            flow_data = get_stock_flow_data(ticker, min_days=5)
+            if flow_data.get("data_available", False):
+                df = flow_data["df"]
+                latest_row = df.iloc[-1]
+                current_price = float(latest_row['close_price'])
+                diff = float(latest_row['diff'])
             
         eval_amount = current_price * quantity
         invested_amount = avg_price * quantity

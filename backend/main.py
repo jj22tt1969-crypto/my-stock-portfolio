@@ -76,15 +76,78 @@ def get_server_health():
     return {"status": "ok"}
 
 
+import threading
+
+_PORTFOLIO_ACTIVITY_LOCK = threading.Lock()
+_ACTIVE_PORTFOLIO_REQUESTS = 0
+_FIRST_PORTFOLIO_SERVED = False
+_STARTUP_PREWARM_TASK = None
+_SHUTDOWN_STOP_EVENT = threading.Event()
+
+
+def _mark_portfolio_request_start():
+    global _ACTIVE_PORTFOLIO_REQUESTS
+    with _PORTFOLIO_ACTIVITY_LOCK:
+        _ACTIVE_PORTFOLIO_REQUESTS += 1
+
+
+def _mark_portfolio_request_end():
+    global _ACTIVE_PORTFOLIO_REQUESTS, _FIRST_PORTFOLIO_SERVED
+    with _PORTFOLIO_ACTIVITY_LOCK:
+        _ACTIVE_PORTFOLIO_REQUESTS = max(0, _ACTIVE_PORTFOLIO_REQUESTS - 1)
+        _FIRST_PORTFOLIO_SERVED = True
+
+
+async def _deferred_recommend_prewarm():
+    """
+    P1-2: 사용자 최초 화면 및 포트폴리오 조회를 최우선 처리한 뒤 추천 Pre-Warm 실행.
+    - 최초 포트폴리오 요청이 완료되거나 최대 유휴 대기(20초) 후, 진행 중인 포트폴리오 요청이 없을 때 시작
+    - 백그라운드 동시 작업량을 max_workers=5로 제한해 Render/로컬 CPU·GIL 경합 방지
+    - 서버 종료/재시작 시 _SHUTDOWN_STOP_EVENT 및 태스크 취소로 안전 종료
+    """
+    try:
+        # 1단계: 부팅 직후 정적 자산/최초 포트폴리오 요청에 자원 양보 (최대 20초 또는 최초 포트폴리오 완료 시까지)
+        waited = 0.0
+        while waited < 20.0 and not _SHUTDOWN_STOP_EVENT.is_set():
+            with _PORTFOLIO_ACTIVITY_LOCK:
+                first_done = _FIRST_PORTFOLIO_SERVED
+                active_cnt = _ACTIVE_PORTFOLIO_REQUESTS
+            if first_done and active_cnt == 0:
+                break
+            await asyncio.sleep(0.5)
+            waited += 0.5
+
+        # 2단계: 진행 중인 포트폴리오 조회가 있다면 완료될 때까지 최대 10초 추가 양보
+        extra_wait = 0.0
+        while extra_wait < 10.0 and not _SHUTDOWN_STOP_EVENT.is_set():
+            with _PORTFOLIO_ACTIVITY_LOCK:
+                if _ACTIVE_PORTFOLIO_REQUESTS == 0:
+                    break
+            await asyncio.sleep(0.5)
+            extra_wait += 0.5
+
+        if _SHUTDOWN_STOP_EVENT.is_set():
+            return
+
+        loop = asyncio.get_running_loop()
+        from backend.router.recommend_router import warm_recommend_snapshot
+        await loop.run_in_executor(None, partial(warm_recommend_snapshot, False, 5))
+    except asyncio.CancelledError:
+        return
+    except Exception:
+        pass
+
+
 @app.on_event("startup")
 async def startup_warmup_cache():
     """
     서버 가동 시:
-    1. KRX 전종목 캐시 사전 워밍업 (Stage 1 Screener 즉시 응답 보장)
-    2. Recommendation Snapshot Pre-Warm 백그라운드 실행
-       (Cold Run 45초 문제 해결 - 첫 추천 요청이 도착하기 전에 스냅샷 확보)
+    1. KRX 전종목 캐시 사전 워밍업 (종목 검색/자동완성 응답 보장)
+    2. Recommendation Snapshot Pre-Warm 지연 스케줄링 (최초 화면·포트폴리오 우선 처리 후 실행)
     """
-    loop = asyncio.get_event_loop()
+    global _STARTUP_PREWARM_TASK
+    _SHUTDOWN_STOP_EVENT.clear()
+    loop = asyncio.get_running_loop()
 
     # 1. KRX 전종목 캐시 워밍
     try:
@@ -93,12 +156,26 @@ async def startup_warmup_cache():
     except Exception:
         pass
 
-    # 2. Recommendation Snapshot Pre-Warm (백그라운드, 비블로킹)
+    # 2. Recommendation Snapshot Pre-Warm (중복 태스크 방지 + 초기 요청 우선 양보)
     try:
-        from backend.router.recommend_router import warm_recommend_snapshot
-        loop.run_in_executor(None, warm_recommend_snapshot)
+        if _STARTUP_PREWARM_TASK is None or _STARTUP_PREWARM_TASK.done():
+            _STARTUP_PREWARM_TASK = asyncio.create_task(_deferred_recommend_prewarm())
     except Exception:
         pass
+
+
+@app.on_event("shutdown")
+async def shutdown_cleanup_tasks():
+    """서버 종료 및 재시작 시 대기 중인 백그라운드 Pre-Warm 태스크 안전 정리"""
+    global _STARTUP_PREWARM_TASK
+    _SHUTDOWN_STOP_EVENT.set()
+    if _STARTUP_PREWARM_TASK is not None and not _STARTUP_PREWARM_TASK.done():
+        _STARTUP_PREWARM_TASK.cancel()
+        try:
+            await _STARTUP_PREWARM_TASK
+        except asyncio.CancelledError:
+            pass
+    _STARTUP_PREWARM_TASK = None
 
 
 class AddStockRequest(BaseModel):
@@ -368,6 +445,7 @@ def analyze_decision(
 # 6. 포트폴리오 조회 API (asset_type: 'STOCK' 또는 'ETF')
 @app.get("/api/portfolio")
 def get_portfolio(asset_type: str = Query("STOCK", description="자산분류 ('STOCK': 개별주식, 'ETF': ETF)")):
+    _mark_portfolio_request_start()
     try:
         target_asset_type = asset_type.upper() if asset_type else "STOCK"
         data = pe.analyze_portfolio(asset_type=target_asset_type)
@@ -423,6 +501,8 @@ def get_portfolio(asset_type: str = Query("STOCK", description="자산분류 ('S
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        _mark_portfolio_request_end()
 
 # 6-1. 15초 자동 타이머 전용 초경량 시세 조회 API
 @app.get("/api/portfolio/live-prices")

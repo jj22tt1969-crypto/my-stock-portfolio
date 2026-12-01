@@ -485,25 +485,65 @@ def fetch_fdr_flow_data(ticker: str, days: int = 30) -> pd.DataFrame:
 
 
 import time
+import threading
 
 _FLOW_DATA_CACHE = {}
+_FLOW_CACHE_LOCK = threading.Lock()
 _CACHE_TTL_SECONDS = 60
+_REQUIRED_FLOW_COLUMNS = {'date', 'close_price', 'diff', 'volume', 'foreign_net_buy', 'institution_net_buy'}
+
+
+def _find_reusable_flow_cache(ticker: str, min_days: int, now_ts: float):
+    """
+    P1-5: 동일 정규화 종목코드에 대해 요청 기간(min_days), 필수 컬럼, 유효 TTL(60초),
+    정상 데이터(data_available=True) 조건을 모두 충족하는 상위 기간 캐시만 안전하게 재사용.
+    """
+    exact_key = f"{ticker}_{min_days}"
+    with _FLOW_CACHE_LOCK:
+        # 1. 정확히 일치하는 캐시 키 우선 조회
+        if exact_key in _FLOW_DATA_CACHE:
+            cached_time, cached_data = _FLOW_DATA_CACHE[exact_key]
+            if now_ts - cached_time < _CACHE_TTL_SECONDS:
+                return cached_data
+
+        # 2. 동일 종목의 더 긴 기간(cached_min_days >= min_days) 정상 캐시 안전 재사용
+        prefix = f"{ticker}_"
+        best_match = None
+        best_time = -1.0
+        for k, (c_ts, c_data) in _FLOW_DATA_CACHE.items():
+            if not k.startswith(prefix):
+                continue
+            if now_ts - c_ts >= _CACHE_TTL_SECONDS:
+                continue
+            if not isinstance(c_data, dict) or not c_data.get("data_available", False):
+                continue
+            if c_data.get("ticker") != ticker:
+                continue
+            try:
+                cached_min_days = int(k[len(prefix):])
+            except ValueError:
+                continue
+            if cached_min_days < min_days:
+                continue
+            c_df = c_data.get("df")
+            if c_df is None or len(c_df) < min_days:
+                continue
+            if not _REQUIRED_FLOW_COLUMNS.issubset(set(c_df.columns)):
+                continue
+            if c_ts > best_time:
+                best_time = c_ts
+                best_match = c_data
+        return best_match
+
 
 def get_stock_flow_data(ticker_or_name: str, min_days: int = 20) -> dict:
     """
     종목 데이터 수집 + 장중 실시간 현재가 융합 (60초 인메모리 캐싱 적용)
     """
     now_ts = time.time()
-    cache_key = f"{ticker_or_name}_{min_days}"
-    
-    if cache_key in _FLOW_DATA_CACHE:
-        cached_time, cached_data = _FLOW_DATA_CACHE[cache_key]
-        if now_ts - cached_time < _CACHE_TTL_SECONDS:
-            return cached_data
-
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     today_str = datetime.now().strftime("%Y-%m-%d")
-    
+
     ticker, name = resolve_ticker(ticker_or_name)
     if not ticker:
         err_res = {
@@ -516,6 +556,11 @@ def get_stock_flow_data(ticker_or_name: str, min_days: int = 20) -> dict:
             "is_delayed": False
         }
         return err_res
+
+    cache_key = f"{ticker}_{min_days}"
+    reusable = _find_reusable_flow_cache(ticker, min_days, now_ts)
+    if reusable is not None:
+        return reusable
 
 
     # ETF 자산군 식별 (Render 해외 IP 환경에서 PyKRX/Naver frgn 지연을 우회하여 ETF 시세 수집 0.3s 직행)
@@ -581,13 +626,14 @@ def get_stock_flow_data(ticker_or_name: str, min_days: int = 20) -> dict:
             "is_delayed": False
         }
         # 기존 캐시에 성공 데이터가 존재하는 경우, 실패 결과로 덮어쓰지 않고 기존 성공 캐시 보호
-        if cache_key in _FLOW_DATA_CACHE:
-            old_ts, old_data = _FLOW_DATA_CACHE[cache_key]
-            if old_data.get("data_available", False):
-                return old_data
+        with _FLOW_CACHE_LOCK:
+            if cache_key in _FLOW_DATA_CACHE:
+                old_ts, old_data = _FLOW_DATA_CACHE[cache_key]
+                if old_data.get("data_available", False):
+                    return old_data
 
-        # 성공 캐시가 없더라도 실패 결과를 짧은 TTL 5초 동안만 저장하여 일시 오류 후 즉시 재시도 허용
-        _FLOW_DATA_CACHE[cache_key] = (now_ts - _CACHE_TTL_SECONDS + 5, fail_res)
+            # 성공 캐시가 없더라도 실패 결과를 짧은 TTL 5초 동안만 저장하여 일시 오류 후 즉시 재시도 허용
+            _FLOW_DATA_CACHE[cache_key] = (now_ts - _CACHE_TTL_SECONDS + 5, fail_res)
         return fail_res
 
     # 2. 장중 실시간 현재가 수집 및 최신 행 융합(Override)
@@ -638,7 +684,8 @@ def get_stock_flow_data(ticker_or_name: str, min_days: int = 20) -> dict:
         "df": df,
         "investor_breakdown": {} if is_etf else fetch_investor_breakdown_data(ticker, days=min_days)
     }
-    _FLOW_DATA_CACHE[cache_key] = (now_ts, res)
+    with _FLOW_CACHE_LOCK:
+        _FLOW_DATA_CACHE[cache_key] = (now_ts, res)
     return res
 
 

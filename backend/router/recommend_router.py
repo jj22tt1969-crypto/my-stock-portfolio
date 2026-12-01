@@ -70,15 +70,15 @@ def _trigger_background_warm(import_executor=None) -> bool:
     return True
 
 
-def _do_warm_job():
-    """실제 Pre-Warm 수행 (별도 스레드)"""
-    logger.info("[Snapshot] Pre-Warm 시작 (Stage1 → Stage2 → Stage3)")
+def _do_warm_job(max_workers: int = 5):
+    """실제 Pre-Warm 수행 (별도 스레드, 150종목 추천 대상 및 평가 기준 100% 불변)"""
+    logger.info(f"[Snapshot] Pre-Warm 시작 (Stage1 → Stage2 → Stage3, max_workers={max_workers})")
     t_start = time.time()
     try:
         quant_res = run_quant_recommendation(
             stock_stage1_count=100,
             etf_stage1_count=50,
-            max_workers=10
+            max_workers=max_workers
         )
         elapsed = time.time() - t_start
         with _SNAPSHOT_LOCK:
@@ -102,7 +102,7 @@ def _do_warm_job():
         return False
 
 
-def warm_recommend_snapshot(force: bool = False) -> bool:
+def warm_recommend_snapshot(force: bool = False, max_workers: int = 5) -> bool:
     """
     전체시장 Quant 추천 스냅샷을 Pre-Warm한다 (main.py startup 호출용).
     - 이미 WARMING 중이면 중복 실행 방지 후 False 반환
@@ -124,7 +124,7 @@ def warm_recommend_snapshot(force: bool = False) -> bool:
         _RECOMMEND_SNAPSHOT["status"] = "WARMING"
         _RECOMMEND_SNAPSHOT["error"] = None
 
-    return _do_warm_job()
+    return _do_warm_job(max_workers=max_workers)
 
 router = APIRouter(prefix="/api/recommend", tags=["Quant AI Recommendation"])
 
