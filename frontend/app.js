@@ -5604,8 +5604,204 @@ async function loadForwardTestDashboard() {
             renderFundamentalShadowSection(data.fundamental_shadow_stats, ftFCurrentHorizon);
         }
 
+        // 6. 🛡️ DRM 독립 Forward Test 읽기 전용 렌더링 (기존 Forward Test에 영향 없도록 독립 비동기 호출)
+        loadDrmForwardTestReadonly().catch(() => {});
+
     } catch (e) {
         console.error("Forward Test Dashboard Load Error:", e);
+    }
+}
+
+async function loadDrmForwardTestReadonly() {
+    const noticeEl = document.getElementById('ftDrmNoticeBanner');
+    const contentEl = document.getElementById('ftDrmContentWrap');
+    if (!noticeEl || !contentEl) return;
+
+    try {
+        const resp = await fetch('/api/forward-test/drm-readonly');
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const res = await resp.json();
+
+        if (res.status !== 'success' || !res.data) {
+            contentEl.style.display = 'none';
+            noticeEl.style.display = 'block';
+            noticeEl.innerHTML = `ℹ️ ${escapeHtml(res.message || 'DRM Forward Test 데이터가 없습니다.')}`;
+            return;
+        }
+
+        noticeEl.style.display = 'none';
+        contentEl.style.display = 'block';
+
+        const { summary, latest_models, horizon_stats, recent_runs } = res.data;
+
+        // KPI 카드
+        const elDays = document.getElementById('ftDrmRecordedDays');
+        const elDate = document.getElementById('ftDrmLatestDate');
+        const elRecs = document.getElementById('ftDrmRecCounts');
+        if (elDays) elDays.textContent = `${summary.recorded_days}일 (${summary.first_date} ~ ${summary.latest_date})`;
+        if (elDate) elDate.textContent = `${summary.latest_date} · ${Number(summary.benchmark_close || 0).toFixed(2)}`;
+
+        const mMap = {};
+        (latest_models || []).forEach(m => { mMap[m.model_id] = m; });
+        const v2aCnt = mMap['V2_A_REGIME_CAP20'] ? mMap['V2_A_REGIME_CAP20'].rec_count : 0;
+        const v2ablCnt = mMap['V2_ABL_WEIGHTS_CAP20'] ? mMap['V2_ABL_WEIGHTS_CAP20'].rec_count : 0;
+        if (elRecs) elRecs.textContent = `V2_A ${v2aCnt}종목 / V2_ABL ${v2ablCnt}종목`;
+
+        // 1) 최신 모델별 스냅샷 표
+        const modelLabels = {
+            V2_A_REGIME_CAP20: '🛡️ DRM V2_A (상대백분위·20%상한)',
+            V2_ABL_WEIGHTS_CAP20: '🛡️ DRM V2_ABL (신규배점·20%상한)',
+            V1_GATE70_CAP20: '📐 DRM V1_GATE70 (비교군)',
+            LOW_VOL_10: '📊 단순 저변동성 TOP10 (비교군)',
+            SIMPLE_RS_10: '📈 단순 상대강도 TOP10 (비교군)',
+            BENCHMARK_KS200: '🏛️ KOSPI200 지수 (기준선)',
+        };
+        const tbody = document.getElementById('ftDrmModelsBody');
+        if (tbody) {
+            tbody.innerHTML = (latest_models || []).map(m => {
+                const isDrm = m.model_id.startsWith('V2_') || m.model_id.startsWith('V1_');
+                const eqPct = (Number(m.planned_equity_weight || 0) * 100).toFixed(0);
+                const cashPct = (Number(m.planned_cash_weight || 0) * 100).toFixed(0);
+                const cntBadgeColor = m.rec_count > 0 ? '#34d399' : '#94a3b8';
+                let detailCell = '';
+                if (m.model_id === 'BENCHMARK_KS200') {
+                    detailCell = '<span style="color:#94a3b8;">공식 지수 기준선 (KS200)</span>';
+                } else if (m.rec_count === 0) {
+                    detailCell = `<span style="color:#fbbf24; font-weight:600;">추천 없음 (현금 100%)</span> <span style="color:#64748b; font-size:11px;">${escapeHtml(m.no_rec_reason || '')}</span>`;
+                } else {
+                    const chips = (m.positions || []).map(p =>
+                        `<span style="display:inline-block; margin:2px 4px 2px 0; padding:2px 7px; border-radius:5px; background:rgba(56,189,248,0.12); border:1px solid rgba(56,189,248,0.3); color:#e2e8f0; font-size:11px;"><strong>${escapeHtml(p.name)}</strong> <span style="color:#94a3b8;">${escapeHtml(p.ticker)}</span> · ${(Number(p.target_weight || 0) * 100).toFixed(0)}%</span>`
+                    ).join('');
+                    detailCell = chips;
+                }
+                return `
+                    <tr style="border-bottom: 1px solid rgba(255,255,255,0.06); background: ${isDrm ? 'rgba(16,185,129,0.04)' : 'transparent'};">
+                        <td style="padding: 9px 10px; font-weight: 700; color: ${isDrm ? '#34d399' : '#e2e8f0'}; white-space: nowrap;">${modelLabels[m.model_id] || escapeHtml(m.model_id)}</td>
+                        <td style="padding: 9px 10px; color: #94a3b8; font-size: 11px; white-space: nowrap;">${escapeHtml(m.score_scope)}<br>${escapeHtml(m.weighting_policy)}</td>
+                        <td style="padding: 9px 10px; text-align: center; font-weight: 800; color: ${cntBadgeColor};">${m.rec_count}</td>
+                        <td style="padding: 9px 10px; text-align: center; color: #cbd5e1; white-space: nowrap;">${eqPct}% / ${cashPct}%</td>
+                        <td style="padding: 9px 10px;">${detailCell}</td>
+                    </tr>
+                `;
+            }).join('');
+        }
+
+        // 2) 추천 종목 상세 표 (종목이 있는 모델별 접기/펼치기)
+        const posWrap = document.getElementById('ftDrmPositionsWrap');
+        if (posWrap) {
+            const modelsWithPos = (latest_models || []).filter(m => m.positions && m.positions.length > 0);
+            if (modelsWithPos.length === 0) {
+                posWrap.innerHTML = '';
+            } else {
+                posWrap.innerHTML = modelsWithPos.map(m => {
+                    const isDrm = m.model_id.startsWith('V2_') || m.model_id.startsWith('V1_');
+                    const rows = m.positions.map(p => {
+                        const px = p.entry_ref_price != null ? Number(p.entry_ref_price).toLocaleString() + '원' : '-';
+                        const p90 = p.price_score_90 != null ? Number(p.price_score_90).toFixed(1) : '-';
+                        const f10 = p.flow_score_10 != null ? Number(p.flow_score_10).toFixed(1) : '미확보(NULL)';
+                        const dcr = p.dcr != null ? `${Number(p.dcr).toFixed(1)}%` : '-';
+                        const ucr = p.ucr != null ? `${Number(p.ucr).toFixed(1)}%` : '-';
+                        const rs = (p.rs_60d != null && p.rs_125d != null) ? `${Number(p.rs_60d).toFixed(1)} / ${Number(p.rs_125d).toFixed(1)}` : '-';
+                        return `
+                            <tr style="border-bottom: 1px solid rgba(255,255,255,0.05);">
+                                <td style="padding: 6px 8px; text-align:center; color:#94a3b8;">${p.rank}</td>
+                                <td style="padding: 6px 8px; font-weight:700; color:#f8fafc;">${escapeHtml(p.name)} <span style="color:#94a3b8; font-weight:400;">(${escapeHtml(p.ticker)})</span></td>
+                                <td style="padding: 6px 8px; text-align:right; color:#38bdf8; font-weight:700;">${(Number(p.target_weight || 0) * 100).toFixed(1)}%</td>
+                                <td style="padding: 6px 8px; text-align:right; color:#e2e8f0;">${px}</td>
+                                <td style="padding: 6px 8px; text-align:right; color:#34d399;">${p90}</td>
+                                <td style="padding: 6px 8px; text-align:right; color:#94a3b8;">${f10}</td>
+                                <td style="padding: 6px 8px; text-align:right; color:#cbd5e1;">${dcr} / ${ucr}</td>
+                                <td style="padding: 6px 8px; text-align:right; color:#cbd5e1;">${rs}</td>
+                                <td style="padding: 6px 8px; text-align:center; color:#93c5fd;">${escapeHtml(p.confidence_grade || '-')}</td>
+                            </tr>
+                        `;
+                    }).join('');
+                    return `
+                        <details ${isDrm ? 'open' : ''} style="margin-bottom: 8px; background: rgba(30, 41, 59, 0.45); border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; padding: 8px 12px;">
+                            <summary style="font-size: 12px; font-weight: 700; color: ${isDrm ? '#34d399' : '#cbd5e1'}; cursor: pointer; user-select: none;">
+                                📋 ${modelLabels[m.model_id] || escapeHtml(m.model_id)} 추천종목 상세 (${m.positions.length}종목)
+                            </summary>
+                            <div style="margin-top: 8px; overflow-x: auto;">
+                                <table style="width: 100%; border-collapse: collapse; font-size: 11.5px;">
+                                    <thead>
+                                        <tr style="color:#94a3b8; border-bottom:1px solid rgba(255,255,255,0.1);">
+                                            <th style="padding:6px 8px; text-align:center;">순위</th>
+                                            <th style="padding:6px 8px; text-align:left;">종목명(코드)</th>
+                                            <th style="padding:6px 8px; text-align:right;">진입비중</th>
+                                            <th style="padding:6px 8px; text-align:right;">기준종가</th>
+                                            <th style="padding:6px 8px; text-align:right;">가격(90)</th>
+                                            <th style="padding:6px 8px; text-align:right;">수급(10)</th>
+                                            <th style="padding:6px 8px; text-align:right;">DCR / UCR</th>
+                                            <th style="padding:6px 8px; text-align:right;">RS 60/125d</th>
+                                            <th style="padding:6px 8px; text-align:center;">신뢰도</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>${rows}</tbody>
+                                </table>
+                            </div>
+                        </details>
+                    `;
+                }).join('');
+            }
+        }
+
+        // 3) 20·60·125거래일 성과 추적표
+        const hBody = document.getElementById('ftDrmHorizonBody');
+        if (hBody) {
+            const fmtH = (d) => {
+                if (!d || !d.count) return '<span style="color:#64748b;">대기 (표본 0건)</span>';
+                const pStr = d.avg_port_excess_pct != null ? `${d.avg_port_excess_pct >= 0 ? '+' : ''}${d.avg_port_excess_pct.toFixed(2)}%p` : '-';
+                const eStr = d.avg_eq_excess_pct != null ? `${d.avg_eq_excess_pct >= 0 ? '+' : ''}${d.avg_eq_excess_pct.toFixed(2)}%p` : '현금';
+                const pCol = d.avg_port_excess_pct > 0 ? '#34d399' : (d.avg_port_excess_pct < 0 ? '#f87171' : '#cbd5e1');
+                return `<span style="color:${pCol}; font-weight:700;">${pStr}</span> <span style="color:#94a3b8;">/ ${eStr} (n=${d.count})</span>`;
+            };
+            hBody.innerHTML = (horizon_stats || []).map(h => `
+                <tr style="border-bottom: 1px solid rgba(255,255,255,0.06);">
+                    <td style="padding: 7px 10px; font-weight: 700; color: #e2e8f0;">${modelLabels[h.model_id] || escapeHtml(h.model_id)}</td>
+                    <td style="padding: 7px 10px;">${fmtH(h.d20)}</td>
+                    <td style="padding: 7px 10px;">${fmtH(h.d60)}</td>
+                    <td style="padding: 7px 10px;">${fmtH(h.d125)}</td>
+                </tr>
+            `).join('');
+        }
+
+        // 4) 최근 일별 기록 이력
+        const histEl = document.getElementById('ftDrmHistoryContainer');
+        if (histEl) {
+            const hRows = (recent_runs || []).map(r => `
+                <tr style="border-bottom: 1px solid rgba(255,255,255,0.05);">
+                    <td style="padding: 6px 8px; color:#f8fafc; font-weight:600;">${escapeHtml(r.as_of_date)}</td>
+                    <td style="padding: 6px 8px; text-align:right; color:#cbd5e1;">${Number(r.benchmark_close || 0).toFixed(2)}</td>
+                    <td style="padding: 6px 8px; text-align:center; color:#34d399; font-weight:700;">${r.v2_a}</td>
+                    <td style="padding: 6px 8px; text-align:center; color:#34d399;">${r.v2_abl}</td>
+                    <td style="padding: 6px 8px; text-align:center; color:#94a3b8;">${r.v1_g70}</td>
+                    <td style="padding: 6px 8px; text-align:center; color:#cbd5e1;">${r.low_vol}</td>
+                    <td style="padding: 6px 8px; text-align:center; color:#cbd5e1;">${r.simple_rs}</td>
+                    <td style="padding: 6px 8px; text-align:center; color:#93c5fd;">${escapeHtml(r.data_status)}</td>
+                </tr>
+            `).join('');
+            histEl.innerHTML = `
+                <table style="width: 100%; border-collapse: collapse; font-size: 11.5px;">
+                    <thead>
+                        <tr style="color:#94a3b8; border-bottom:1px solid rgba(255,255,255,0.1);">
+                            <th style="padding:6px 8px; text-align:left;">기준일</th>
+                            <th style="padding:6px 8px; text-align:right;">KS200</th>
+                            <th style="padding:6px 8px; text-align:center;">V2_A</th>
+                            <th style="padding:6px 8px; text-align:center;">V2_ABL</th>
+                            <th style="padding:6px 8px; text-align:center;">V1_G70</th>
+                            <th style="padding:6px 8px; text-align:center;">LOW_VOL</th>
+                            <th style="padding:6px 8px; text-align:center;">SIMPLE_RS</th>
+                            <th style="padding:6px 8px; text-align:center;">상태</th>
+                        </tr>
+                    </thead>
+                    <tbody>${hRows}</tbody>
+                </table>
+            `;
+        }
+    } catch (e) {
+        contentEl.style.display = 'none';
+        noticeEl.style.display = 'block';
+        noticeEl.innerHTML = 'ℹ️ DRM Forward Test 조회를 불러오지 못했습니다. (기존 Forward Test 기능에는 영향 없음)';
     }
 }
 

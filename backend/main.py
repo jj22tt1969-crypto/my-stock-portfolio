@@ -820,6 +820,185 @@ def delete_forward_test_signal(signal_id: int):
         raise HTTPException(status_code=404, detail="해당 신호를 찾을 수 없거나 이미 삭제되었습니다.")
     return {"status": "success", "message": f"신호(ID: {signal_id})가 삭제되었습니다."}
 
+
+@app.get("/api/forward-test/drm-readonly")
+def get_drm_forward_test_readonly():
+    """
+    [실험·읽기 전용] 독립 DRM Forward Test(drm.db) 스냅샷 및 성과 추적 조회 API.
+    - 기존 운영 DB(SQLite/Supabase), V2 엔진, AI 추천에 일절 접근·쓰기하지 않음.
+    - PC 로컬 DRM DB 미존재 환경(Render 모바일 등)에서는 오류 없이 unavailable 반환.
+    """
+    import sqlite3
+    from urllib.parse import quote
+
+    default_drm_db = os.path.abspath(
+        os.path.join(os.path.dirname(os.path.dirname(__file__)), "..", "stock_drm_worktree", "drm", "data", "drm.db")
+    )
+    drm_db_path = os.environ.get("DRM_DB_PATH") or default_drm_db
+
+    if not os.path.exists(drm_db_path):
+        return {
+            "status": "unavailable",
+            "message": "PC 로컬 DRM Forward Test DB(drm.db)가 연결되어 있지 않습니다. (모바일/원격 환경 미연동)",
+        }
+
+    conn = None
+    try:
+        db_uri = "file:" + quote(drm_db_path.replace("\\", "/"), safe="/:") + "?mode=ro"
+        conn = sqlite3.connect(db_uri, uri=True, timeout=2.0)
+        conn.row_factory = sqlite3.Row
+
+        tbl = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='drm_ft_runs'"
+        ).fetchone()
+        if not tbl:
+            return {"status": "empty", "message": "DRM Forward Test 기록이 아직 없습니다."}
+
+        runs = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT as_of_date, market, run_at, model_bundle_version, benchmark_code, "
+                "benchmark_close, universe_count, data_status, elapsed_sec "
+                "FROM drm_ft_runs WHERE market='KOSPI200' ORDER BY as_of_date"
+            ).fetchall()
+        ]
+        if not runs:
+            return {"status": "empty", "message": "DRM Forward Test 기록이 아직 없습니다."}
+
+        latest = runs[-1]
+        latest_dt = latest["as_of_date"]
+
+        latest_sigs = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM drm_ft_signals WHERE as_of_date=? AND market='KOSPI200' ORDER BY model_id",
+                (latest_dt,),
+            ).fetchall()
+        ]
+        latest_pos = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT model_id, rank, ticker, name, entry_ref_price, entry_exec_date, entry_exec_price, "
+                "target_weight, price_score_90, flow_score_10, total_score_100, ffcs_score, flow_complete, "
+                "dcr, ucr, capture_spread, rs_60d, rs_125d, confidence_grade "
+                "FROM drm_ft_positions WHERE as_of_date=? AND market='KOSPI200' ORDER BY model_id, rank",
+                (latest_dt,),
+            ).fetchall()
+        ]
+        pos_by_model = {}
+        for p in latest_pos:
+            pos_by_model.setdefault(p["model_id"], []).append(p)
+
+        model_order = [
+            "V2_A_REGIME_CAP20",
+            "V2_ABL_WEIGHTS_CAP20",
+            "V1_GATE70_CAP20",
+            "LOW_VOL_10",
+            "SIMPLE_RS_10",
+            "BENCHMARK_KS200",
+        ]
+        sig_by_model = {s["model_id"]: s for s in latest_sigs}
+        latest_models = []
+        for mid in model_order:
+            s = sig_by_model.get(mid)
+            if not s:
+                continue
+            latest_models.append({
+                "model_id": mid,
+                "score_scope": s["score_scope"],
+                "weighting_policy": s["weighting_policy"],
+                "rec_count": s["rec_count"],
+                "planned_equity_weight": s["planned_equity_weight"],
+                "planned_cash_weight": s["planned_cash_weight"],
+                "no_rec_reason": s["no_rec_reason"],
+                "positions": pos_by_model.get(mid, []),
+            })
+
+        # 20 / 60 / 125-day aggregated forward outcomes
+        all_sigs = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT as_of_date, model_id, rec_count, "
+                "eval_20d_date, eval_20d_port_net_pct, eval_20d_eq_only_net_pct, eval_20d_bm_pct, eval_20d_port_excess_pct, eval_20d_eq_excess_pct, "
+                "eval_60d_date, eval_60d_port_net_pct, eval_60d_eq_only_net_pct, eval_60d_bm_pct, eval_60d_port_excess_pct, eval_60d_eq_excess_pct, eval_60d_mdd_pct, "
+                "eval_125d_date, eval_125d_port_net_pct, eval_125d_eq_only_net_pct, eval_125d_bm_pct, eval_125d_port_excess_pct, eval_125d_eq_excess_pct, eval_125d_mdd_pct "
+                "FROM drm_ft_signals WHERE market='KOSPI200' ORDER BY as_of_date"
+            ).fetchall()
+        ]
+        sigs_by_model = {}
+        counts_by_date = {}
+        for r in all_sigs:
+            sigs_by_model.setdefault(r["model_id"], []).append(r)
+            counts_by_date.setdefault(r["as_of_date"], {})[r["model_id"]] = r["rec_count"]
+
+        horizon_stats = []
+        for mid in model_order:
+            mrows = sigs_by_model.get(mid, [])
+            item = {"model_id": mid}
+            for h in (20, 60, 125):
+                done = [r for r in mrows if r.get(f"eval_{h}d_date") is not None]
+                if done:
+                    p_ex = [r[f"eval_{h}d_port_excess_pct"] for r in done if r.get(f"eval_{h}d_port_excess_pct") is not None]
+                    e_ex = [r[f"eval_{h}d_eq_excess_pct"] for r in done if r.get(f"eval_{h}d_eq_excess_pct") is not None]
+                    item[f"d{h}"] = {
+                        "count": len(done),
+                        "avg_port_excess_pct": round(sum(p_ex) / len(p_ex), 2) if p_ex else None,
+                        "avg_eq_excess_pct": round(sum(e_ex) / len(e_ex), 2) if e_ex else None,
+                    }
+                else:
+                    item[f"d{h}"] = {"count": 0, "avg_port_excess_pct": None, "avg_eq_excess_pct": None}
+            horizon_stats.append(item)
+
+        recent_runs = []
+        for r in reversed(runs[-30:]):
+            dt = r["as_of_date"]
+            cm = counts_by_date.get(dt, {})
+            recent_runs.append({
+                "as_of_date": dt,
+                "benchmark_close": r["benchmark_close"],
+                "data_status": r["data_status"],
+                "v2_a": cm.get("V2_A_REGIME_CAP20", 0),
+                "v2_abl": cm.get("V2_ABL_WEIGHTS_CAP20", 0),
+                "v1_g70": cm.get("V1_GATE70_CAP20", 0),
+                "low_vol": cm.get("LOW_VOL_10", 0),
+                "simple_rs": cm.get("SIMPLE_RS_10", 0),
+            })
+
+        nav_days = conn.execute(
+            "SELECT COUNT(DISTINCT nav_date) FROM drm_ft_daily_nav WHERE market='KOSPI200'"
+        ).fetchone()[0]
+
+        return {
+            "status": "success",
+            "data": {
+                "summary": {
+                    "recorded_days": len(runs),
+                    "target_days_min": 125,
+                    "target_days_max": 250,
+                    "first_date": runs[0]["as_of_date"],
+                    "latest_date": latest_dt,
+                    "benchmark_close": latest["benchmark_close"],
+                    "universe_count": latest["universe_count"],
+                    "data_status": latest["data_status"],
+                    "model_bundle_version": latest["model_bundle_version"],
+                    "integration_status": "NOT_READY",
+                    "kosdaq150_status": "DEFERRED_API_REQUIRED",
+                    "nav_days": nav_days,
+                },
+                "latest_models": latest_models,
+                "horizon_stats": horizon_stats,
+                "recent_runs": recent_runs,
+            },
+        }
+    except Exception as e:
+        return {"status": "error", "message": f"DRM DB 읽기 전용 조회 오류: {e}"}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
 # 프론트엔드 정적 파일 서빙 (HTML5 Dashboard UI)
 frontend_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "frontend")
 if os.path.exists(frontend_dir):

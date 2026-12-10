@@ -524,6 +524,104 @@
                                         </div>
                                     </details>
                                 </div>
+
+                                <!-- 6. 🛡️ DRM 독립 Forward Test 추적 섹션 (STEP 8C · 실험/읽기 전용) -->
+                                <div id="ftDrmReadonlySection" style="margin-top: 24px; background: rgba(15, 23, 42, 0.75); border: 1px solid rgba(16, 185, 129, 0.3); border-radius: 12px; padding: 18px; box-sizing: border-box; max-width: 100%; overflow: hidden;">
+                                    <div style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; border-bottom: 1px solid rgba(255,255,255,0.08); padding-bottom: 12px;">
+                                        <div>
+                                            <h4 style="font-size: 15px; font-weight: 800; color: #34d399; margin: 0 0 4px 0; display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                                                🛡️ DRM 독립 Forward Test 추적
+                                                <span style="font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 4px; background: rgba(16,185,129,0.15); color: #34d399; border: 1px solid rgba(16,185,129,0.35);">실험 · 읽기 전용</span>
+                                                <span style="font-size: 10.5px; font-weight: 600; padding: 2px 7px; border-radius: 4px; background: rgba(245,158,11,0.12); color: #fbbf24; border: 1px solid rgba(245,158,11,0.3);">정식 연동 보류</span>
+                                            </h4>
+                                            <p style="font-size: 11.5px; color: #94a3b8; margin: 0;">
+                                                PC 로컬 독립 DRM DB(drm.db)의 KOSPI200 동결 모델 추천 스냅샷 및 20·60·125거래일 성과를 읽기 전용으로 조회합니다. (일일 기록은 장 마감 후 DRM_ForwardTest_실행.bat 실행)
+                                            </p>
+                                        </div>
+                                        <div style="display: flex; align-items: center; gap: 8px;">
+                                            <span style="font-size: 10.5px; color: #cbd5e1; background: rgba(30, 41, 59, 0.8); border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; padding: 4px 8px;">
+                                                🔒 기존 V2·AI추천·운영DB 완전 분리
+                                            </span>
+                                            <button type="button" class="btn btn-sm" onclick="loadDrmForwardTestReadonly()" style="background: rgba(30, 41, 59, 0.85); border: 1px solid rgba(52,211,153,0.35); color: #34d399; font-weight: 700; padding: 5px 10px; border-radius: 7px; cursor: pointer; font-size: 11.5px;">
+                                                🔄 DRM 조회
+                                            </button>
+                                        </div>
+                                    </div>
+
+                                    <!-- 안내/오류 배너 -->
+                                    <div id="ftDrmNoticeBanner" style="display: none; background: rgba(30, 41, 59, 0.65); border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 8px; padding: 14px; text-align: center; font-size: 12px; color: #cbd5e1;"></div>
+
+                                    <!-- 본문 영역 (정상 조회 시 노출) -->
+                                    <div id="ftDrmContentWrap" style="display: none;">
+                                        <!-- KPI 4대 카드 -->
+                                        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 16px;">
+                                            <div style="background: rgba(30, 41, 59, 0.6); padding: 10px 12px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.06); text-align: center;">
+                                                <div style="font-size: 11px; color: #94a3b8; margin-bottom: 4px;">누적 기록일 (목표 125~250일)</div>
+                                                <div id="ftDrmRecordedDays" style="font-size: 16px; font-weight: 800; color: #34d399;">-</div>
+                                            </div>
+                                            <div style="background: rgba(30, 41, 59, 0.6); padding: 10px 12px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.06); text-align: center;">
+                                                <div style="font-size: 11px; color: #94a3b8; margin-bottom: 4px;">최신 기준일 / KS200</div>
+                                                <div id="ftDrmLatestDate" style="font-size: 14px; font-weight: 800; color: #f8fafc;">-</div>
+                                            </div>
+                                            <div style="background: rgba(30, 41, 59, 0.6); padding: 10px 12px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.06); text-align: center;">
+                                                <div style="font-size: 11px; color: #94a3b8; margin-bottom: 4px;">DRM 추천 (V2_A / V2_ABL)</div>
+                                                <div id="ftDrmRecCounts" style="font-size: 15px; font-weight: 800; color: #38bdf8;">-</div>
+                                            </div>
+                                            <div style="background: rgba(30, 41, 59, 0.6); padding: 10px 12px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.06); text-align: center;">
+                                                <div style="font-size: 11px; color: #94a3b8; margin-bottom: 4px;">비중 규칙 / KOSDAQ150</div>
+                                                <div style="font-size: 12px; font-weight: 700; color: #fbbf24; padding-top: 2px;">진입시 최대20% · KQ150 보류</div>
+                                            </div>
+                                        </div>
+
+                                        <!-- 1) 최신 기준일 모델별 스냅샷 & 추천종목 -->
+                                        <div style="font-size: 12.5px; font-weight: 800; color: #e2e8f0; margin-bottom: 8px;">
+                                            📌 최신 기준일 동결 모델별 추천 스냅샷
+                                        </div>
+                                        <div style="overflow-x: auto; margin-bottom: 16px;">
+                                            <table style="width: 100%; border-collapse: collapse; font-size: 12px; text-align: left;">
+                                                <thead>
+                                                    <tr style="background: rgba(30, 41, 59, 0.85); color: #94a3b8; border-bottom: 1px solid rgba(255,255,255,0.1);">
+                                                        <th style="padding: 8px 10px;">모델명</th>
+                                                        <th style="padding: 8px 10px;">범위 / 비중규칙</th>
+                                                        <th style="padding: 8px 10px; text-align: center;">종목수</th>
+                                                        <th style="padding: 8px 10px; text-align: center;">주식 / 현금</th>
+                                                        <th style="padding: 8px 10px;">추천 종목 또는 추천없음 사유</th>
+                                                    </tr>
+                                                </thead>
+                                                <tbody id="ftDrmModelsBody"></tbody>
+                                            </table>
+                                        </div>
+
+                                        <!-- 2) 추천 종목 상세 표 (펼치기/접기) -->
+                                        <div id="ftDrmPositionsWrap" style="margin-bottom: 16px;"></div>
+
+                                        <!-- 3) 20·60·125거래일 자동 성과 추적 -->
+                                        <div style="font-size: 12.5px; font-weight: 800; color: #e2e8f0; margin-bottom: 8px;">
+                                            📈 20 · 60 · 125거래일 자동 성과 추적 (왕복비용 0.35% · 익일 t+1 체결 · 현금 vs 순수주식 분리)
+                                        </div>
+                                        <div style="overflow-x: auto; margin-bottom: 14px;">
+                                            <table style="width: 100%; border-collapse: collapse; font-size: 12px; text-align: left;">
+                                                <thead>
+                                                    <tr style="background: rgba(30, 41, 59, 0.85); color: #94a3b8; border-bottom: 1px solid rgba(255,255,255,0.1);">
+                                                        <th style="padding: 8px 10px;">모델명</th>
+                                                        <th style="padding: 8px 10px;">20거래일 초과수익 (포트 / 순수주식)</th>
+                                                        <th style="padding: 8px 10px;">60거래일 초과수익 (포트 / 순수주식)</th>
+                                                        <th style="padding: 8px 10px;">125거래일 초과수익 (포트 / 순수주식)</th>
+                                                    </tr>
+                                                </thead>
+                                                <tbody id="ftDrmHorizonBody"></tbody>
+                                            </table>
+                                        </div>
+
+                                        <!-- 4) 일별 기록 이력 -->
+                                        <details style="background: rgba(30, 41, 59, 0.5); border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; padding: 10px 14px;">
+                                            <summary style="font-size: 12px; font-weight: 700; color: #cbd5e1; cursor: pointer; user-select: none;">
+                                                🗓️ 최근 일별 Forward Test 기록 이력 (펼치기/접기)
+                                            </summary>
+                                            <div id="ftDrmHistoryContainer" style="margin-top: 10px; overflow-x: auto;"></div>
+                                        </details>
+                                    </div>
+                                </div>
                             </div>
                         </div>
                     </main>
@@ -1278,7 +1376,7 @@
         </div>
     </div>
 
-    <script src="/app.js?v=20261201_auto"></script>
+    <script src="/app.js?v=20261210_drm_ro"></script>
     <script>
         // Sync market index values to mirror ticker items for seamless loop (0 duplicate IDs)
         document.addEventListener('DOMContentLoaded', function() {
