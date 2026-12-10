@@ -837,9 +837,44 @@ def get_drm_forward_test_readonly():
     drm_db_path = os.environ.get("DRM_DB_PATH") or default_drm_db
 
     if not os.path.exists(drm_db_path):
+        # 2순위 (Render 모바일 / 원격 환경): Supabase 독립 요약 테이블(drm_ft_snapshots) 읽기 전용 조회
+        db_url = (os.environ.get("DATABASE_URL") or "").strip()
+        if db_url.startswith("postgres"):
+            pg_conn = None
+            try:
+                import json as _json
+                import psycopg2
+                pg_conn = psycopg2.connect(db_url, connect_timeout=8)
+                pg_conn.set_session(readonly=True, autocommit=True)
+                with pg_conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT payload_json, synced_at FROM drm_ft_snapshots WHERE market = %s",
+                        ("KOSPI200",),
+                    )
+                    row = cur.fetchone()
+                if row and row[0]:
+                    payload = _json.loads(row[0])
+                    if isinstance(payload, dict) and isinstance(payload.get("summary"), dict):
+                        payload["summary"]["synced_at"] = row[1]
+                    return {"status": "success", "source": "supabase_snapshot", "data": payload}
+                return {
+                    "status": "empty",
+                    "message": "동기화된 DRM Forward Test 스냅샷이 아직 없습니다. PC에서 DRM_ForwardTest_실행.bat을 1회 실행해 주세요.",
+                }
+            except Exception:
+                return {
+                    "status": "unavailable",
+                    "message": "DRM Forward Test 원격 스냅샷을 조회할 수 없습니다. (기존 앱 기능에는 영향 없음)",
+                }
+            finally:
+                if pg_conn is not None:
+                    try:
+                        pg_conn.close()
+                    except Exception:
+                        pass
         return {
             "status": "unavailable",
-            "message": "PC 로컬 DRM Forward Test DB(drm.db)가 연결되어 있지 않습니다. (모바일/원격 환경 미연동)",
+            "message": "PC 로컬 DRM Forward Test DB(drm.db)가 연결되어 있지 않습니다.",
         }
 
     conn = None
