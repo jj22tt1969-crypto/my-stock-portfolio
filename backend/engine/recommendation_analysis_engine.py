@@ -414,9 +414,17 @@ def analyze_candidates_quant_parallel(
                 logger.error(f"[QuantEngine] Exception analyzing quant for {cand.get('name')}({cand.get('ticker')}): {e}")
                 results.append(analyze_quant_candidate({**cand, "data_available": False}))
 
-    # 원래 후보 순서 보존
+    # 원래 후보 순서 보존 (dict.get 기본인자 즉시 평가로 인한 중복 분석 및 미처리 예외 방지; 누락 종목은 명시적 실패 결과 보존)
     ticker_to_res = {r["ticker"]: r for r in results}
-    return [ticker_to_res.get(c["ticker"], analyze_quant_candidate(c)) for c in candidates]
+    ordered_results = []
+    for c in candidates:
+        tk = c["ticker"]
+        if tk in ticker_to_res:
+            ordered_results.append(ticker_to_res[tk])
+        else:
+            logger.error(f"[QuantEngine] Missing parallel result for {c.get('name')}({tk}); recording explicit failure fallback")
+            ordered_results.append(analyze_quant_candidate({**c, "data_available": False}))
+    return ordered_results
 
 
 def rank_quant_candidates(

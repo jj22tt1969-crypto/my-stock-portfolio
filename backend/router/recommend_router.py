@@ -183,6 +183,7 @@ def ask_quant_recommendation(req: RecommendRequest = Body(...)) -> Dict[str, Any
 
     results: List[Dict[str, Any]] = []
     message = ""
+    res_status = "OK"
     is_stale_data = False
     data_as_of = None
 
@@ -191,6 +192,7 @@ def ask_quant_recommendation(req: RecommendRequest = Body(...)) -> Dict[str, Any
             # 보유 종목 전용 단기 분석 (portfolio.db READ-ONLY)
             holdings = db.get_all_stocks(asset_type="ALL")
             if not holdings:
+                res_status = "NO_MATCH"
                 message = "현재 등록된 포트폴리오 보유 종목이 없습니다."
             else:
                 # 보유 종목 수급 분석 준비
@@ -209,6 +211,7 @@ def ask_quant_recommendation(req: RecommendRequest = Body(...)) -> Dict[str, Any
                 analyzed_holdings = analyze_candidates_quant_parallel(cands_to_analyze, max_workers=5)
                 ranked_holdings = rank_quant_candidates(analyzed_holdings, recommend_target="SHORT", max_count=req_count, is_etf=False)
                 results = ranked_holdings
+                res_status = "OK" if results else "NO_MATCH"
                 message = f"현재 보유 종목({len(holdings)}개) 중 단기 유망 조건에 부합하는 종목 {len(results)}개를 순위별로 정렬했습니다."
 
         else:

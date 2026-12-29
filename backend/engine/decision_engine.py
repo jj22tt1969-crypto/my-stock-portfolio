@@ -399,17 +399,18 @@ def apply_conditional_trend_filter(
     exceptions = []
 
     # 예외 1: 외국인 + 기관/연기금 동시 순매수
-    concurrency_code = flow_res.get("concurrency", {}).get("code", "")
+    concurrency_info = flow_res.get("concurrency", {}) if isinstance(flow_res, dict) else {}
+    concurrency_code = concurrency_info.get("code", "") if isinstance(concurrency_info, dict) else ""
     if concurrency_code == "BOTH_BUY":
         exceptions.append("최근 5일 누적 외국인·기관 동반 순매수")
 
     # 예외 2: RMI / RSI 과매도 구간 반등 (RSI <= 38)
-    rsi_val = tech_res.get("rsi", 50.0)
+    rsi_val = tech_res.get("rsi", 50.0) if isinstance(tech_res, dict) else 50.0
     if rsi_val <= 38.0:
         exceptions.append(f"RSI({rsi_val:.1f}) 과매도 기술적 반등 기대")
 
-    # 예외 3: timing_engine 강한 하단 반등 신호
-    timing_sig = timing_res.get("timing_signal", "NEUTRAL")
+    # 예외 3: timing_engine 강한 하단 반등 신호 (timing_res 미제공/None 시 NEUTRAL 보수 처리)
+    timing_sig = timing_res.get("timing_signal", "NEUTRAL") if isinstance(timing_res, dict) else "NEUTRAL"
     if timing_sig == "BUY":
         exceptions.append("Timing Engine 볼린저 하단 반등 신호")
 
