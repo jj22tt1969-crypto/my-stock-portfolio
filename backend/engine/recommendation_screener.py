@@ -197,6 +197,7 @@ def screen_stock_universe(target_count: int = 100, force_reload: bool = False) -
             _STOCK_BULK_CACHE = None
 
     # 2. 캐시 미스 시 1순위 FDR Bulk Fetch -> 실패/유효데이터 부족 시 2순위 네이버 거래대금 순위 대체 수집
+    required_cols = ['Code', 'Name', 'Market', 'Close', 'Volume', 'Amount', 'Marcap', 'ChagesRatio']
     if not cache_hit:
         t_start_fetch = time.time()
         df_krx = None
@@ -204,14 +205,23 @@ def screen_stock_universe(target_count: int = 100, force_reload: bool = False) -
         try:
             df_krx = _fetch_fdr_krx_listing()
             api_calls_count += 1
-            if df_krx is not None and not df_krx.empty and "Code" in df_krx.columns and "Name" in df_krx.columns:
-                amt_col = pd.to_numeric(df_krx["Amount"], errors="coerce") if "Amount" in df_krx.columns else pd.Series(dtype=float)
-                if not amt_col.empty and (amt_col > 0).sum() >= min(target_count, 50):
-                    fdr_valid = True
-                    data_source = "FDR_KRX"
-                    coverage_scope = "FULL_MARKET_FDR"
+            if df_krx is not None and not df_krx.empty:
+                # FinanceDataReader 0.9.211+ ('ChangesRatio') / 구버전 ('ChagesRatio') 양방향 호환 정규화
+                if 'ChangesRatio' in df_krx.columns and 'ChagesRatio' not in df_krx.columns:
+                    df_krx = df_krx.copy()
+                    df_krx['ChagesRatio'] = df_krx['ChangesRatio']
+                missing_cols = [c for c in required_cols if c not in df_krx.columns]
+                if not missing_cols:
+                    amt_col = pd.to_numeric(df_krx["Amount"], errors="coerce")
+                    if not amt_col.empty and (amt_col > 0).sum() >= min(target_count, 50):
+                        fdr_valid = True
+                        data_source = "FDR_KRX"
+                        coverage_scope = "FULL_MARKET_FDR"
+                    else:
+                        fdr_error_msg = "FDR KRX listing missing valid Amount data."
                 else:
-                    fdr_error_msg = "FDR KRX listing missing valid Amount data."
+                    fdr_error_msg = f"FDR KRX listing missing required columns: {missing_cols}"
+                    logger.warning(f"[Screener] 1순위 FDR 필수 컬럼 누락({missing_cols}) -> 2순위 네이버 대체 시도")
             else:
                 fdr_error_msg = "FDR KRX bulk listing returned empty data."
         except Exception as e:
@@ -267,13 +277,18 @@ def screen_stock_universe(target_count: int = 100, force_reload: bool = False) -
     t_start_filter = time.time()
 
     # 기본 필수 컬럼 및 타입 검증
-    required_cols = ['Code', 'Name', 'Market', 'Close', 'Volume', 'Amount', 'Marcap', 'ChagesRatio']
+    if 'ChangesRatio' in df_krx.columns and 'ChagesRatio' not in df_krx.columns:
+        df_krx = df_krx.copy()
+        df_krx['ChagesRatio'] = df_krx['ChangesRatio']
     for col in required_cols:
         if col not in df_krx.columns:
             return {
                 "status": "unavailable",
                 "error": f"Required column '{col}' missing in KRX listing data.",
+                "data_source": data_source,
+                "coverage_scope": "UNAVAILABLE",
                 "total_input_count": total_input_count,
+                "candidates_count": 0,
                 "candidates": []
             }
 
