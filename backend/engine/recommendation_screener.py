@@ -48,6 +48,124 @@ def _fetch_fdr_etf_listing() -> pd.DataFrame:
     return fdr.StockListing('ETF/KR')
 
 
+def _parse_naver_numeric(val: Any) -> float:
+    if val is None:
+        return float('nan')
+    s = str(val).replace(',', '').strip()
+    if not s or s == '-':
+        return float('nan')
+    try:
+        return float(s)
+    except Exception:
+        return float('nan')
+
+
+def _is_pure_stock_candidate_row(code: str, name: str) -> bool:
+    """기존 screen_stock_universe 제외 필터(스팩/우선주/리츠/ETN)와 동일한 판별식"""
+    if not code or not name:
+        return False
+    name_u = name.upper()
+    if '스팩' in name or 'SPAC' in name_u:
+        return False
+    if name.endswith(('우', '우B', '우(G)')) or code.endswith(('5', '6', '7', '8', '9', 'K', 'L', 'M')):
+        return False
+    if '리츠' in name or 'REIT' in name_u:
+        return False
+    if 'ETN' in name_u:
+        return False
+    return True
+
+
+def _fetch_naver_pricetop_krx_listing(target_count: int = 100, max_pages_per_market: int = 6) -> Dict[str, Any]:
+    """
+    FDR KRX 실패/유효데이터 부족 시 2순위 대체 수집:
+    네이버 공개 거래대금 순위 API (m.stock.naver.com/api/stocks/priceTop/KOSPI & KOSDAQ)
+    - 각 시장에서 순수 개별주(stockEndType=='stock' + 기존 제외필터 통과 + 거래대금>0)가
+      target_count 이상 확보될 때까지 페이지 조회 → 양 시장 합집합 정렬 시 전체시장 통합 상위 target_count를
+      누락 없이(FULL_MARKET_EXACT_TOP) 확보.
+    - 단위 변환: accumulatedTradingValue(백만원) -> 원(x1e6), marketValue(억원) -> 원(x1e8)
+    """
+    import requests
+    _ensure_ssl_env()
+    ca_path = os.environ.get('REQUESTS_CA_BUNDLE') or True
+    headers = {"User-Agent": "Mozilla/5.0"}
+
+    rows: List[Dict[str, Any]] = []
+    seen_codes = set()
+    api_calls = 0
+    latest_traded_at = None
+    market_complete = {}
+    market_pure_counts = {}
+
+    for mkt in ("KOSPI", "KOSDAQ"):
+        pure_valid_cnt = 0
+        exhausted = False
+        for page in range(1, max_pages_per_market + 1):
+            url = f"https://m.stock.naver.com/api/stocks/priceTop/{mkt}?page={page}&pageSize=100"
+            resp = requests.get(url, headers=headers, timeout=10, verify=ca_path)
+            api_calls += 1
+            if resp.status_code != 200:
+                raise RuntimeError(f"Naver priceTop/{mkt} HTTP {resp.status_code}")
+            payload = resp.json()
+            stocks = payload.get("stocks") or []
+            if not stocks:
+                exhausted = True
+                break
+
+            for s in stocks:
+                if latest_traded_at is None and s.get("localTradedAt"):
+                    latest_traded_at = str(s.get("localTradedAt"))
+                if str(s.get("stockEndType", "")).lower() != "stock":
+                    continue
+
+                code = str(s.get("itemCode", "")).strip().zfill(6)
+                name = str(s.get("stockName", "")).strip()
+                if not code or not name or code in seen_codes:
+                    continue
+                seen_codes.add(code)
+
+                close_v = _parse_naver_numeric(s.get("closePrice"))
+                vol_v = _parse_naver_numeric(s.get("accumulatedTradingVolume"))
+                amt_m = _parse_naver_numeric(s.get("accumulatedTradingValue"))
+                mcap_e = _parse_naver_numeric(s.get("marketValue"))
+                chg_v = _parse_naver_numeric(s.get("fluctuationsRatio"))
+
+                amt_krw = amt_m * 1_000_000.0 if not pd.isna(amt_m) else float('nan')
+                mcap_krw = mcap_e * 100_000_000.0 if not pd.isna(mcap_e) else float('nan')
+
+                rows.append({
+                    "Code": code,
+                    "Name": name,
+                    "Market": mkt,
+                    "Close": close_v,
+                    "Volume": vol_v,
+                    "Amount": amt_krw,
+                    "Marcap": mcap_krw,
+                    "ChagesRatio": chg_v,
+                })
+                if _is_pure_stock_candidate_row(code, name) and not pd.isna(amt_krw) and amt_krw > 0:
+                    pure_valid_cnt += 1
+
+            if len(stocks) < 100:
+                exhausted = True
+                break
+            if pure_valid_cnt >= target_count:
+                break
+
+        market_pure_counts[mkt] = pure_valid_cnt
+        market_complete[mkt] = (pure_valid_cnt >= target_count) or exhausted
+
+    df_nav = pd.DataFrame(rows)
+    coverage_scope = "FULL_MARKET_EXACT_TOP" if all(market_complete.values()) else "PARTIAL_MARKET_LIMITED"
+    return {
+        "df": df_nav,
+        "api_calls": api_calls,
+        "data_as_of": latest_traded_at,
+        "coverage_scope": coverage_scope,
+        "market_pure_counts": market_pure_counts,
+    }
+
+
 def screen_stock_universe(target_count: int = 100, force_reload: bool = False) -> Dict[str, Any]:
     """
     KOSPI / KOSDAQ 전체 개별주 대상 Stage 1 고속 1차 유동성 스크리너
@@ -60,6 +178,11 @@ def screen_stock_universe(target_count: int = 100, force_reload: bool = False) -
 
     cache_hit = False
     fetch_time = 0.0
+    data_source = "FDR_KRX"
+    coverage_scope = "FULL_MARKET_FDR"
+    data_as_of = None
+    api_calls_count = 0
+    fdr_error_msg = None
 
     # 1. 메모리 캐시 확인
     if not force_reload and _STOCK_BULK_CACHE is not None:
@@ -67,31 +190,76 @@ def screen_stock_universe(target_count: int = 100, force_reload: bool = False) -
         if now - cached_ts < _CACHE_TTL_SECONDS:
             cache_hit = True
             df_krx = _STOCK_BULK_CACHE.get("df")
+            data_source = _STOCK_BULK_CACHE.get("data_source", "FDR_KRX")
+            coverage_scope = _STOCK_BULK_CACHE.get("coverage_scope", "FULL_MARKET_FDR")
+            data_as_of = _STOCK_BULK_CACHE.get("data_as_of")
         else:
             _STOCK_BULK_CACHE = None
 
-    # 2. 캐시 미스 시 Bulk 데이터 Fetch
+    # 2. 캐시 미스 시 1순위 FDR Bulk Fetch -> 실패/유효데이터 부족 시 2순위 네이버 거래대금 순위 대체 수집
     if not cache_hit:
         t_start_fetch = time.time()
+        df_krx = None
+        fdr_valid = False
         try:
             df_krx = _fetch_fdr_krx_listing()
-            fetch_time = time.time() - t_start_fetch
-            if df_krx is None or df_krx.empty:
+            api_calls_count += 1
+            if df_krx is not None and not df_krx.empty and "Code" in df_krx.columns and "Name" in df_krx.columns:
+                amt_col = pd.to_numeric(df_krx["Amount"], errors="coerce") if "Amount" in df_krx.columns else pd.Series(dtype=float)
+                if not amt_col.empty and (amt_col > 0).sum() >= min(target_count, 50):
+                    fdr_valid = True
+                    data_source = "FDR_KRX"
+                    coverage_scope = "FULL_MARKET_FDR"
+                else:
+                    fdr_error_msg = "FDR KRX listing missing valid Amount data."
+            else:
+                fdr_error_msg = "FDR KRX bulk listing returned empty data."
+        except Exception as e:
+            fdr_error_msg = f"KRX Universe bulk fetch failed: {str(e)}"
+            logger.warning(f"[Screener] 1순위 FDR KRX bulk fetch 실패 -> 2순위 네이버 거래대금 순위 대체 시도: {e}")
+
+        if not fdr_valid:
+            try:
+                nav_res = _fetch_naver_pricetop_krx_listing(target_count=target_count)
+                api_calls_count += nav_res["api_calls"]
+                df_nav = nav_res["df"]
+                if df_nav is not None and not df_nav.empty:
+                    df_krx = df_nav
+                    data_source = "NAVER_PRICETOP_FALLBACK"
+                    coverage_scope = nav_res["coverage_scope"]
+                    data_as_of = nav_res["data_as_of"]
+                    logger.info(
+                        f"[Screener] 2순위 네이버 거래대금 순위 대체 수집 성공 "
+                        f"(rows={len(df_krx)}, calls={nav_res['api_calls']}, scope={coverage_scope}, as_of={data_as_of})"
+                    )
+                else:
+                    raise RuntimeError("Naver priceTop fallback returned empty data.")
+            except Exception as nav_e:
+                fetch_time = time.time() - t_start_fetch
+                logger.error(f"[Screener] 1순위 FDR({fdr_error_msg}) 및 2순위 네이버 대체 수집 모두 실패: {nav_e}")
                 return {
                     "status": "unavailable",
-                    "error": "FDR KRX bulk listing returned empty data.",
+                    "error": f"FDR failed ({fdr_error_msg}); Naver fallback failed ({str(nav_e)})",
+                    "data_source": "UNAVAILABLE",
+                    "coverage_scope": "UNAVAILABLE",
+                    "data_as_of": None,
                     "total_input_count": 0,
-                    "candidates": []
+                    "candidates_count": 0,
+                    "candidates": [],
+                    "metrics": {
+                        "fetch_time_sec": round(fetch_time, 6),
+                        "api_calls_count": api_calls_count,
+                    },
                 }
-            _STOCK_BULK_CACHE = {"ts": now, "df": df_krx}
-        except Exception as e:
-            logger.error(f"[Screener] FDR KRX bulk fetch failed: {e}")
-            return {
-                "status": "unavailable",
-                "error": f"KRX Universe bulk fetch failed: {str(e)}",
-                "total_input_count": 0,
-                "candidates": []
-            }
+
+        fetch_time = time.time() - t_start_fetch
+        _STOCK_BULK_CACHE = {
+            "ts": now,
+            "df": df_krx,
+            "data_source": data_source,
+            "coverage_scope": coverage_scope,
+            "data_as_of": data_as_of,
+        }
 
     total_input_count = len(df_krx)
 
@@ -180,10 +348,16 @@ def screen_stock_universe(target_count: int = 100, force_reload: bool = False) -
         norm_market = "KOSDAQ" if market_str == "KOSDAQ GLOBAL" else market_str
 
         raw_close = row.get('Close')
-        close_val = int(raw_close) if not pd.isna(raw_close) and str(raw_close).replace('-', '').isdigit() and str(raw_close).strip() != '-' else 0
+        try:
+            close_val = int(round(float(raw_close))) if not pd.isna(raw_close) and str(raw_close).strip() != '-' else 0
+        except Exception:
+            close_val = 0
 
         raw_vol = row.get('Volume')
-        volume_val = int(raw_vol) if not pd.isna(raw_vol) and str(raw_vol).isdigit() else 0
+        try:
+            volume_val = int(round(float(raw_vol))) if not pd.isna(raw_vol) and str(raw_vol).strip() != '-' else 0
+        except Exception:
+            volume_val = 0
 
         raw_amt = row.get('Amount')
         amount_val = float(raw_amt) if not pd.isna(raw_amt) and str(raw_amt).strip() != '-' else 0.0
@@ -212,6 +386,9 @@ def screen_stock_universe(target_count: int = 100, force_reload: bool = False) -
     return {
         "status": "success",
         "universe_type": "STOCK",
+        "data_source": data_source,
+        "coverage_scope": coverage_scope,
+        "data_as_of": data_as_of,
         "cache_hit": cache_hit,
         "total_input_count": total_input_count,
         "filtered_count": filtered_count,
@@ -223,7 +400,7 @@ def screen_stock_universe(target_count: int = 100, force_reload: bool = False) -
             "filter_time_sec": round(filter_time, 6),
             "sort_time_sec": round(sort_time, 6),
             "total_time_sec": round(total_time, 6),
-            "api_calls_count": 0
+            "api_calls_count": api_calls_count
         },
         "breakdown": {
             "spacs_count": len(spacs),
@@ -347,6 +524,8 @@ def screen_etf_universe(target_count: int = 50, force_reload: bool = False) -> D
     return {
         "status": "success",
         "universe_type": "ETF",
+        "data_source": "FDR_ETF_KR_NAVER",
+        "coverage_scope": "FULL_MARKET_ETF",
         "cache_hit": cache_hit,
         "total_input_count": total_input_count,
         "filtered_count": filtered_count,

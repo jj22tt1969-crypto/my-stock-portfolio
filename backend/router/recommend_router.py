@@ -148,6 +148,30 @@ def get_recommend_status() -> Dict[str, Any]:
         age_sec = round((datetime.now(timezone.utc) - warmed_at).total_seconds())
         data_as_of = warmed_at.strftime("%Y-%m-%d %H:%M:%S UTC")
 
+    q_ref = snap["quant_res"] or snap["last_good_quant_res"]
+    diagnostics = None
+    if isinstance(q_ref, dict):
+        fs = q_ref.get("flow_screener_stats", {})
+        st_s1 = fs.get("stock_stage1_meta", {})
+        et_s1 = fs.get("etf_stage1_meta", {})
+        st_s2 = fs.get("stock_stats", {})
+        et_s2 = fs.get("etf_stats", {})
+        st_q = q_ref.get("stock_results", {})
+        et_q = q_ref.get("etf_results", {})
+        diagnostics = {
+            "stock_stage1_source": st_s1.get("data_source"),
+            "stock_coverage_scope": st_s1.get("coverage_scope"),
+            "stock_stage1_count": st_s1.get("candidates_count", st_s2.get("total_input", 0)),
+            "stock_stage2_success": st_s2.get("success_count", 0),
+            "stock_stage3_count": len(st_q.get("all_quant_analyzed", [])),
+            "stock_ready": st_s2.get("success_count", 0) > 0 and len(st_q.get("all_quant_analyzed", [])) > 0,
+            "etf_stage1_source": et_s1.get("data_source"),
+            "etf_stage1_count": et_s1.get("candidates_count", et_s2.get("total_input", 0)),
+            "etf_stage2_success": et_s2.get("success_count", 0),
+            "etf_stage3_count": len(et_q.get("all_quant_analyzed", [])),
+            "etf_ready": et_s2.get("success_count", 0) > 0 and len(et_q.get("all_quant_analyzed", [])) > 0,
+        }
+
     return {
         "status": status,
         "snapshot_age_sec": age_sec,
@@ -156,6 +180,7 @@ def get_recommend_status() -> Dict[str, Any]:
         "data_as_of": data_as_of,
         "has_last_good": has_last_good,
         "error": error,
+        "diagnostics": diagnostics,
     }
 
 
@@ -186,9 +211,11 @@ def ask_quant_recommendation(req: RecommendRequest = Body(...)) -> Dict[str, Any
     res_status = "OK"
     is_stale_data = False
     data_as_of = None
+    active_coverage_scope = None
 
     try:
         if intent == "PORTFOLIO_SHORT_RANK":
+            active_coverage_scope = "PORTFOLIO"
             # 보유 종목 전용 단기 분석 (portfolio.db READ-ONLY)
             holdings = db.get_all_stocks(asset_type="ALL")
             if not holdings:
@@ -313,6 +340,9 @@ def ask_quant_recommendation(req: RecommendRequest = Body(...)) -> Dict[str, Any
             # 수급 데이터 가용성 통계 확인 (DATA_UNAVAILABLE / PARTIAL_DATA 판정용)
             flow_stats = quant_res.get("flow_screener_stats", {})
             target_stats = flow_stats.get("etf_stats", {}) if market_scope == "ETF" else flow_stats.get("stock_stats", {})
+            target_s1_meta = flow_stats.get("etf_stage1_meta", {}) if market_scope == "ETF" else flow_stats.get("stock_stage1_meta", {})
+            active_coverage_scope = target_s1_meta.get("coverage_scope")
+            is_limited_market = (market_scope != "ETF") and (active_coverage_scope == "PARTIAL_MARKET_LIMITED")
             total_input = target_stats.get("total_input", 100)
             succ_cnt = target_stats.get("success_count", 0)
             fail_cnt = target_stats.get("failed_count", 0)
@@ -370,9 +400,18 @@ def ask_quant_recommendation(req: RecommendRequest = Body(...)) -> Dict[str, Any
                     message = "수급 데이터 수집이 원활하지 않아 추천을 보류했습니다. 잠시 후 다시 시도해 주세요."
                 else:
                     res_status = "NO_MATCH"
-                    message = "현재 조건을 충족하는 종목이 없습니다."
+                    if is_limited_market:
+                        message = "현재 조건을 충족하는 종목이 없습니다. (제한된 상위 거래대금 후보 범위 기준)"
+                    else:
+                        message = "현재 조건을 충족하는 종목이 없습니다."
             else:
-                if fail_cnt > 0:
+                if is_limited_market:
+                    res_status = "PARTIAL_DATA"
+                    if fail_cnt > 0:
+                        message = f"{message} (주의: 전체시장 후보 일부가 제한되었고 일부 종목 수급 데이터가 지연되어 확인 가능한 범위 내에서만 분석했습니다.)"
+                    else:
+                        message = f"{message} (주의: 전체시장 후보 일부가 제한되어 확보된 상위 거래대금 범위 내에서만 분석했습니다.)"
+                elif fail_cnt > 0:
                     res_status = "PARTIAL_DATA"
                     message = f"{message} (일부 종목의 수급 데이터가 지연되어 확인 가능한 후보만 분석했습니다.)"
                 else:
@@ -439,6 +478,7 @@ def ask_quant_recommendation(req: RecommendRequest = Body(...)) -> Dict[str, Any
         "elapsed_ms": elapsed_ms,
         "stale": is_stale_data,
         "data_as_of": data_as_of,
+        "coverage_scope": active_coverage_scope,
         "cache": {
             "stage1": True,
             "stage2": True,

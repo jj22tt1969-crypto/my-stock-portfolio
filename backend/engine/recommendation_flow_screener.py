@@ -266,9 +266,25 @@ def process_candidates_flow_parallel(
                     "flow_reasons": [f"수급 분석 중 예외 발생: {str(e)}"]
                 })
 
-    # 원래 후보 순서(Stage1 유동성 순위) 보존
+    # 원래 후보 순서(Stage1 유동성 순위) 보존 — dict.get 기본인자 즉시 평가로 인한 중복 API 호출 및 미처리 예외 방지
     ticker_to_result = {r["ticker"]: r for r in results}
-    ordered_results = [ticker_to_result.get(c["ticker"], analyze_candidate_flow(c)) for c in candidates]
+    ordered_results = []
+    for c in candidates:
+        tk = c["ticker"]
+        if tk in ticker_to_result:
+            ordered_results.append(ticker_to_result[tk])
+        else:
+            logger.error(f"[FlowScreener] Missing parallel flow result for {c.get('name')}({tk}); recording explicit DATA_INSUFFICIENT")
+            ordered_results.append({
+                **c,
+                "flow_status": "MISSING_RESULT",
+                "data_available": False,
+                "foreign": def_flow_dict,
+                "institution": def_flow_dict,
+                "flow_pattern": "DATA_INSUFFICIENT",
+                "flow_tier": "TIER_D",
+                "flow_reasons": ["병렬 수급 분석 결과 누락"]
+            })
     return ordered_results
 
 
@@ -378,11 +394,29 @@ def run_flow_screener(
 
     total_elapsed = time.time() - t_start
 
+    stock_stage1_meta = {
+        "status": stock_stage1_res.get("status", "unknown"),
+        "data_source": stock_stage1_res.get("data_source", "FDR_KRX"),
+        "coverage_scope": stock_stage1_res.get("coverage_scope"),
+        "data_as_of": stock_stage1_res.get("data_as_of"),
+        "candidates_count": len(stock_candidates_input),
+        "api_calls_count": stock_stage1_res.get("metrics", {}).get("api_calls_count", 0),
+        "error": stock_stage1_res.get("error"),
+    }
+    etf_stage1_meta = {
+        "status": etf_stage1_res.get("status", "unknown"),
+        "data_source": etf_stage1_res.get("data_source", "FDR_ETF_KR_NAVER"),
+        "coverage_scope": etf_stage1_res.get("coverage_scope"),
+        "candidates_count": len(etf_candidates_input),
+        "error": etf_stage1_res.get("error"),
+    }
+
     return {
         "status": "success",
         "max_workers": max_workers,
         "total_elapsed_sec": round(total_elapsed, 2),
         "stock_results": {
+            "stage1_meta": stock_stage1_meta,
             "stats": stock_stats,
             "elapsed_sec": round(t_stock_elapsed, 2),
             "stage3_count": len(stock_stage3),
@@ -390,6 +424,7 @@ def run_flow_screener(
             "all_analyzed": stock_analyzed
         },
         "etf_results": {
+            "stage1_meta": etf_stage1_meta,
             "stats": etf_stats,
             "elapsed_sec": round(t_etf_elapsed, 2),
             "stage3_count": len(etf_stage3),
